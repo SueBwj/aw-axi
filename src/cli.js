@@ -1,6 +1,6 @@
 import { AxiError, runAxiCli } from "axi-sdk-js";
 import { parseArgs } from "./args.js";
-import { foreground, formatForegroundError } from "./foreground.js";
+import { foreground, formatForegroundError, usesForegroundPolicy } from "./foreground.js";
 import { clientFrom } from "./options.js";
 import { rulesAdd, rulesExport, rulesPreview, rulesRevert, rulesShow } from "./rules.js";
 import { taskTotals } from "./totals.js";
@@ -62,6 +62,7 @@ Read-only JSON summary of one host's foreground-window activity.
 aw-axi foreground --host <hostname> --start <local-time> --end <local-time> --timezone <zone> --base-url <loopback-url>
 
 Repeat --exclude-app <identifier> to omit full application identifiers, ignoring surrounding whitespace and case.
+Alternatively, pass --screen-activity-policy v1 for a Taipei midnight-based day range recorded by the patched watcher. Do not combine it with --exclude-app.
 The end is exclusive. Durations are integer nanoseconds. No titles, URLs, or raw events are printed.
 `,
   uncategorized: `uncategorized
@@ -125,7 +126,8 @@ export async function main() {
   await runAxiCli({
     description: "Operate the local ActivityWatch API: timers, totals, foreground activity, uncategorized time, category rules, and dashboard settings.",
     version: VERSION,
-    formatError: args[0] === "foreground" ? formatForegroundError : undefined,
+    formatError: args[0] === "foreground"
+      ? (error) => formatForegroundError(error, usesForegroundPolicy(args.slice(1))) : undefined,
     topLevelHelp: TOP_LEVEL_HELP,
     getCommandHelp: (command) => HELP[command] ?? null,
     home: () => home(),
@@ -134,7 +136,8 @@ export async function main() {
       totals: (args) => totalsCommand(args),
       foreground: (args) => foreground(parseArgs(args, {
         command: "foreground",
-        flags: { host: "string", start: "string", end: "string", timezone: "string", "base-url": "string", "exclude-app": "repeatable" },
+        flags: { host: "string", start: "string", end: "string", timezone: "string", "base-url": "string",
+          "exclude-app": "repeatable", "screen-activity-policy": "string" },
         required: ["host", "start", "end", "timezone"],
       })),
       uncategorized: (args) => uncategorizedCommand(args),

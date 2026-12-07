@@ -1,0 +1,367 @@
+--- a/aw_watcher_window/macos.swift
++++ b/aw_watcher_window/macos.swift
+@@ -63,0 +64,9 @@
++enum ScreenActivityDisposition: String, Codable {
++  case include, exclude, unknown
++  case includeAnonymous = "include-anonymous"
++}
++
++var screenActivityPolicy = false
++let loginwindowIdentifiers: Set<String> = ["loginwindow", "loginwindow.app", "com.apple.loginwindow"]
++let exactLoginwindowPattern = #"\A\s*(?:loginwindow(?:\.app)?|com\.apple\.loginwindow)\s*\z"#
++
+@@ -65 +74 @@
+-  var app: String
++  var app: String?
+@@ -67,0 +77,36 @@
++  var screenActivityPolicy: String? = nil
++  var screenActivityDisposition: ScreenActivityDisposition? = nil
++
++  static func classified(_ disposition: ScreenActivityDisposition) -> Self {
++    Self(screenActivityPolicy: "v1", screenActivityDisposition: disposition)
++  }
++}
++
++func normalizedWindowIdentity(_ value: String?) -> String? {
++  guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
++        !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
++  return trimmed.lowercased()
++}
++
++func screenActivityIdentity(name: String?, bundleID: String?) -> ScreenActivityDisposition {
++  let bundle = normalizedWindowIdentity(bundleID)
++  let label = normalizedWindowIdentity(name)
++  if let bundle = bundle, loginwindowIdentifiers.contains(bundle) { return .exclude }
++  if let label = label, loginwindowIdentifiers.contains(label) {
++    // The system bundle ID outranks a localized label; a conflicting label alone cannot qualify an app.
++    if let bundleID = bundleID, !bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .unknown }
++    return .exclude
++  }
++  // A non-alias display name alone cannot rule out a localized system process.
++  guard bundle != nil else { return .unknown }
++  return .include
++}
++
++func screenActivityData(_ identity: ScreenActivityDisposition, _ readWindow: () -> NetworkMessage?) -> NetworkMessage {
++  guard identity == .include else { return .classified(identity) }
++  guard var data = readWindow() else { return .classified(.unknown) }
++  guard normalizedWindowIdentity(data.app) != nil else { return .classified(.includeAnonymous) }
++  data = applyTitlePrivacy(data)
++  data.screenActivityPolicy = "v1"
++  data.screenActivityDisposition = .include
++  return data
+@@ -104 +149 @@
+-  if (logLevel == "DEBUG") {
++  if !screenActivityPolicy && logLevel == "DEBUG" {
+@@ -220,2 +265,2 @@
+-  } catch let regexError {
+-    error("Invalid regex pattern: \(pattern) — \(regexError.localizedDescription)")
++  } catch _ {
++    error("Invalid window exclusion regular expression")
+@@ -230,0 +276,6 @@
++    if argument == "--screen-activity-policy-v1" && !screenActivityPolicy {
++      screenActivityPolicy = true
++      index = arguments.index(after: index)
++      continue
++    }
++
+@@ -289 +340 @@
+-    error("Unknown argument: \(argument)")
++    error("Unknown or duplicate watcher argument")
+@@ -293,0 +345,10 @@
++func applyTitlePrivacy(_ message: NetworkMessage) -> NetworkMessage {
++  var data = message
++  if excludeTitle || titleShouldBeExcluded(data.title ?? "") {
++    data.title = "excluded"
++    // The URL identifies the page at least as precisely as its title.
++    data.url = nil
++  }
++  return data
++}
++
+@@ -369 +430 @@
+-  if !researchEnabled {
++  guard researchEnabled, let app = data.app else {
+@@ -373,2 +434,2 @@
+-  if isResearchBrowser(data.app) {
+-    return NetworkMessage(app: data.app, title: classifyResearch(data.title ?? "", url: data.url), url: nil)
++  if isResearchBrowser(app) {
++    return NetworkMessage(app: app, title: classifyResearch(data.title ?? "", url: data.url), url: nil)
+@@ -384 +445 @@
+-  return NetworkMessage(app: classifyApp(data.app), title: nil, url: nil)
++  return NetworkMessage(app: classifyApp(app), title: nil, url: nil)
+@@ -386,0 +448,38 @@
++var didParseArguments = false
++
++func screenActivityConfigurationSupported() -> Bool {
++  guard let origin = URLComponents(string: baseurl), origin.scheme == "http",
++        let host = origin.host, ["127.0.0.1", "[::1]", "::1"].contains(host),
++        origin.user == nil, origin.password == nil, origin.path.isEmpty,
++        origin.query == nil, origin.fragment == nil,
++        let port = origin.port, (1...65535).contains(port),
++        clientName == "aw-watcher-window", !clientHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
++        bucketName == "aw-watcher-window_\(clientHostname)",
++        bucketName.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\%?#").union(.controlCharacters)) == nil else { return false }
++  // The fixed rule can be represented as an identity-free marker; arbitrary exclusions must not become visible data.
++  return !researchEnabled && excludeAppPatterns.allSatisfy { $0.pattern == exactLoginwindowPattern }
++}
++
++private final class NoWatcherRedirects: NSObject, URLSessionTaskDelegate {
++  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
++                  newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
++    completionHandler(nil)
++  }
++}
++
++private let localWatcherSession: URLSession = {
++  let configuration = URLSessionConfiguration.ephemeral
++  configuration.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
++    "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
++  configuration.timeoutIntervalForRequest = 8
++  return URLSession(configuration: configuration, delegate: NoWatcherRedirects(), delegateQueue: nil)
++}()
++
++private func watcherSession() -> URLSession { screenActivityPolicy ? localWatcherSession : .shared }
++
++private func bucketURL(_ suffix: String = "") -> URL {
++  let pathCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%"))
++  let id = bucketName.addingPercentEncoding(withAllowedCharacters: pathCharacters)!
++  return URL(string: "\(baseurl)/api/0/buckets/\(id)\(suffix)")!
++}
++
+@@ -397 +496 @@
+-    print("Usage: aw-watcher-window <url> <bucket> <hostname> <client> [--exclude-title] [--exclude-titles <pattern> ...] [--exclude-apps <pattern> ...] [--research] [--research-category <pattern> <category> ...] [--research-app-category <app_name> <category> ...]")
++    print("Usage: aw-watcher-window <url> <bucket> <hostname> <client> [--screen-activity-policy-v1] [--exclude-title] [--exclude-titles <pattern> ...] [--exclude-apps <pattern> ...] [--research] [--research-category <pattern> <category> ...] [--research-app-category <app_name> <category> ...]")
+@@ -405 +504,8 @@
+-  parseOptionalArguments(arguments.dropFirst(5))
++  if !didParseArguments {
++    parseOptionalArguments(arguments.dropFirst(5))
++    didParseArguments = true
++  }
++  if screenActivityPolicy && !screenActivityConfigurationSupported() {
++    error("Screen activity requires a numeric HTTP loopback origin, the standard window bucket, and compatible privacy flags")
++    exit(1)
++  }
+@@ -436 +542 @@
+-  let url = URL(string: "\(baseurl)/api/0/buckets/\(bucketName)")!
++  let url = bucketURL()
+@@ -440,2 +546,2 @@
+-  let (_, response) = try await URLSession.shared.upload(for: urlRequest, from: payload)
+-  let status = (response as! HTTPURLResponse).statusCode
++  let (_, response) = try await watcherSession().upload(for: urlRequest, from: payload)
++  let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+@@ -488,0 +595,3 @@
++  private var closedPreviousInterval = false
++  #if SCREEN_ACTIVITY_FIXTURE
++  private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+@@ -490 +599,10 @@
+-  func enqueue(_ heartbeat: Heartbeat) {
++  func waitUntilIdle() async {
++    await withCheckedContinuation { waiter in
++      lock.lock()
++      defer { lock.unlock() }
++      if draining { idleWaiters.append(waiter) } else { waiter.resume() }
++    }
++  }
++  #endif
++
++  func enqueue(_ sample: Heartbeat) {
+@@ -494,5 +612,8 @@
+-    // if you resize a window a ton of events (subsecond) will be fired
+-    // we enforce a 1s minimum gap between events to avoid this
+-    if let last = lastEnqueued, heartbeat.timestamp.timeIntervalSince(last.timestamp) <= 0.5 {
+-      debug("skipping heartbeat, last heartbeat was sent 1s ago")
+-      return
++    var heartbeat = sample
++    if let last = lastEnqueued {
++      let elapsed = heartbeat.timestamp.timeIntervalSince(last.timestamp)
++      if screenActivityPolicy && elapsed < 0 {
++        heartbeat = Heartbeat(timestamp: last.timestamp, data: .classified(.unknown))
++      } else if elapsed <= 0.5 && (!screenActivityPolicy || last.data == heartbeat.data) {
++        return
++      }
+@@ -503 +624,7 @@
+-      queue.removeFirst()
++      if screenActivityPolicy {
++        // A lost transition invalidates the span up to the first surviving observation.
++        let oldest = queue.removeFirst()
++        queue[0] = Heartbeat(timestamp: oldest.timestamp, data: .classified(.unknown))
++      } else {
++        queue.removeFirst()
++      }
+@@ -545,0 +673,4 @@
++      #if SCREEN_ACTIVITY_FIXTURE
++      for waiter in idleWaiters { waiter.resume() }
++      idleWaiters.removeAll()
++      #endif
+@@ -579 +710,2 @@
+-        log("Failed to send heartbeat (\(queued) queued), retrying in \(Int(retryDelay))s: \(error.localizedDescription)")
++        let detail = screenActivityPolicy ? "" : ": \(error.localizedDescription)"
++        log("Failed to send heartbeat (\(queued) queued), retrying in \(Int(retryDelay))s\(detail)")
+@@ -585,0 +718,21 @@
++  private func sendClassified(_ heartbeat: Heartbeat) async throws {
++    if let last = lastSent {
++      let pulse = heartbeat.timestamp.timeIntervalSince(last.timestamp) + 1
++      if last.data == heartbeat.data {
++        try await sendHeartbeatSingle(heartbeat, pulsetime: pulse)
++      } else {
++        // Close the preceding state at the observation boundary, with no gap or overlap.
++        // If the next send fails, retry only that send, not the already accepted close.
++        if !closedPreviousInterval {
++          try await sendHeartbeatSingle(Heartbeat(timestamp: heartbeat.timestamp, data: last.data), pulsetime: pulse)
++          closedPreviousInterval = true
++        }
++        try await sendHeartbeatSingle(heartbeat, pulsetime: 0)
++      }
++    } else {
++      try await sendHeartbeatSingle(heartbeat, pulsetime: 0)
++    }
++    closedPreviousInterval = false
++    lastSent = heartbeat
++  }
++
+@@ -586,0 +740,4 @@
++    if screenActivityPolicy {
++      try await sendClassified(heartbeat)
++      return
++    }
+@@ -625 +782 @@
+-  let url = URL(string: "\(baseurl)/api/0/buckets/\(bucketName)/heartbeat?pulsetime=\(pulsetime)")!
++  let url = bucketURL("/heartbeat?pulsetime=\(pulsetime)")
+@@ -632 +789 @@
+-  let (_, response) = try await URLSession.shared.upload(for: urlRequest, from: payload)
++  let (_, response) = try await watcherSession().upload(for: urlRequest, from: payload)
+@@ -634,2 +791,2 @@
+-  guard (200...299).contains((response as! HTTPURLResponse).statusCode) else {
+-    throw HeartbeatError.error(msg: "Failed to send heartbeat: \(response)")
++  guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
++    throw HeartbeatError.error(msg: "Failed to send heartbeat")
+@@ -638 +795,3 @@
+-  debug("[heartbeat] bucket: \(bucketName), timestamp: \(heartbeat.timestamp), pulsetime: \(round(pulsetime * 10) / 10), app: \(heartbeat.data.app), title: \(heartbeat.data.title ?? ""), url: \(heartbeat.data.url ?? "")")
++  if !screenActivityPolicy {
++    debug("[heartbeat] bucket: \(bucketName), timestamp: \(heartbeat.timestamp), pulsetime: \(round(pulsetime * 10) / 10), app: \(heartbeat.data.app ?? ""), title: \(heartbeat.data.title ?? ""), url: \(heartbeat.data.url ?? "")")
++  }
+@@ -735,0 +895 @@
++      if screenActivityPolicy { sendHeartbeat(Heartbeat(timestamp: .now, data: .classified(.unknown))) }
+@@ -741,0 +902 @@
++    let observedAt = Date.now
+@@ -750 +911 @@
+-      debug("Rebuilding AX observer for pid \(pid) from \(source)")
++      debug("Rebuilding AX observer from \(source)")
+@@ -756 +917 @@
+-    refreshFocusedWindow(for: application)
++    refreshFocusedWindow(for: application, observedAt: observedAt)
+@@ -814 +975 @@
+-      log("Failed to create AX observer for pid \(pid): \(createResult.rawValue)")
++      log("Failed to create AX observer: \(createResult.rawValue)")
+@@ -826 +987 @@
+-      log("Failed to observe focused-window changes for pid \(pid): \(addResult.rawValue)")
++      log("Failed to observe focused-window changes: \(addResult.rawValue)")
+@@ -845 +1006 @@
+-  func refreshFocusedWindow(for application: NSRunningApplication) {
++  func refreshFocusedWindow(for application: NSRunningApplication, observedAt: Date = .now) {
+@@ -847 +1008 @@
+-      debug("Ignoring focused-window refresh for stale pid \(application.processIdentifier)")
++      debug("Ignoring focused-window refresh for a stale process")
+@@ -859 +1020 @@
+-    updateFocusedWindow(focusedWindow, for: application)
++    updateFocusedWindow(focusedWindow, for: application, observedAt: observedAt)
+@@ -862 +1023 @@
+-  func updateFocusedWindow(_ window: AXUIElement?, for application: NSRunningApplication) {
++  func updateFocusedWindow(_ window: AXUIElement?, for application: NSRunningApplication, observedAt: Date) {
+@@ -864 +1025 @@
+-      debug("Ignoring focused-window update for stale pid \(application.processIdentifier)")
++      debug("Ignoring focused-window update for a stale process")
+@@ -897 +1058 @@
+-          log("Failed to observe title changes for pid \(application.processIdentifier): \(addResult.rawValue)")
++          log("Failed to observe title changes: \(addResult.rawValue)")
+@@ -906 +1067 @@
+-    emitHeartbeat(application: application, window: window)
++    emitHeartbeat(application: application, window: window, observedAt: observedAt)
+@@ -940 +1101 @@
+-  func emitHeartbeat(application: NSRunningApplication, window: AXUIElement?) {
++  func emitHeartbeat(application: NSRunningApplication, window: AXUIElement?, observedAt: Date = .now) {
+@@ -942 +1103 @@
+-      debug("Ignoring heartbeat for stale pid \(application.processIdentifier)")
++      debug("Ignoring heartbeat for a stale process")
+@@ -946,5 +1107,11 @@
+-    let applicationName = application.localizedName ?? application.bundleIdentifier ?? ""
+-    // App exclusion is a privacy guarantee and must run before reading titles
+-    // or browser context. Match the real app identity, before incognito or
+-    // research filtering can replace it, and break the heartbeat merge chain
+-    // so the excluded interval stays a gap (ActivityWatch/aw-watcher-window#156).
++    let name = application.localizedName
++    let bundle = application.bundleIdentifier
++    let applicationName = name ?? bundle ?? ""
++    if screenActivityPolicy {
++      let identity = application.isTerminated ? .unknown : screenActivityIdentity(name: name, bundleID: bundle)
++      let data = screenActivityData(identity) { readWindowData(application, window, applicationName) }
++      sendHeartbeat(Heartbeat(timestamp: observedAt, data: data))
++      return
++    }
++
++    // The legacy app rule is a hard drop, before reading window or browser context.
+@@ -955,2 +1121,0 @@
+-
+-    // Calculate now before optional browser scripting, which may take time.
+@@ -957,0 +1123,5 @@
++    guard let data = readWindowData(application, window, applicationName) else { return }
++    sendHeartbeat(Heartbeat(timestamp: nowTime, data: researchEnabled ? applyResearchFilter(data) : applyTitlePrivacy(data)))
++  }
++
++  func readWindowData(_ application: NSRunningApplication, _ window: AXUIElement?, _ applicationName: String) -> NetworkMessage? {
+@@ -970,2 +1140,2 @@
+-        log("Chrome is no longer running, skipping scripting request")
+-        return
++        if !screenActivityPolicy { log("Chrome is no longer running, skipping scripting request") }
++        return nil
+@@ -975,5 +1145,9 @@
+-         let frontWindow = windows().first,
+-         let activeTab = frontWindow.activeTab {
+-        if frontWindow.mode == "incognito" {
+-          data = NetworkMessage(app: "", title: "")
+-        } else {
++         let frontWindow = windows().first {
++        if screenActivityPolicy && frontWindow.mode != "normal" {
++          // Do not read a private or unidentified browser window's tab even when it has no active tab.
++          return NetworkMessage()
++        }
++        if let activeTab = frontWindow.activeTab {
++          if frontWindow.mode == "incognito" {
++            return NetworkMessage(app: "", title: "")
++          }
+@@ -983,0 +1158 @@
++          return data
+@@ -985,6 +1159,0 @@
+-      } else {
+-        // ScriptingBridge is the only incognito detector. Keep app identity so
+-        // foreground tracking stays coherent, but drop AX title/URL.
+-        let fallback = browserHeartbeatAfterContextFailure(app: applicationName)
+-        log("Failed to read Chrome context; emitting foreground heartbeat without title or URL")
+-        data = NetworkMessage(app: fallback.app, title: fallback.title, url: fallback.url)
+@@ -991,0 +1161,4 @@
++      // ScriptingBridge is the only incognito detector. Keep the legacy app-only fallback.
++      let fallback = browserHeartbeatAfterContextFailure(app: applicationName)
++      if !screenActivityPolicy { log("Failed to read Chrome context; emitting foreground heartbeat without title or URL") }
++      data = NetworkMessage(app: fallback.app, title: fallback.title, url: fallback.url)
+@@ -997,2 +1170,2 @@
+-        log("Safari is no longer running, skipping scripting request")
+-        return
++        if !screenActivityPolicy { log("Safari is no longer running, skipping scripting request") }
++        return nil
+@@ -1039,10 +1212 @@
+-    if researchEnabled {
+-      data = applyResearchFilter(data)
+-    } else if excludeTitle || titleShouldBeExcluded(data.title ?? "") {
+-      data.title = "excluded"
+-      // the URL identifies the page at least as precisely as the title does,
+-      // so an excluded window must not report it either
+-      data.url = nil
+-    }
+-
+-    sendHeartbeat(Heartbeat(timestamp: nowTime, data: data))
++    return data
+@@ -1064,0 +1229 @@
++#if !SCREEN_ACTIVITY_FIXTURE
+@@ -1074,0 +1240 @@
++#endif

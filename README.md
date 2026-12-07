@@ -110,7 +110,7 @@ aw-axi foreground --base-url "$AWAXI_BASE_URL" --host "$AW_HOST" \
 
 Each `--exclude-app` matches the full original application identifier after trimming whitespace and folding case with `toLowerCase()`. There are no built-in exclusions, partial matches, or title matches. Application rows keep the original identifier. Events are clipped to `[start, end)` and matching events are removed before counting. The total counts a time segment only once, and each application counts its own overlapping intervals only once. `hasAppOverlap` indicates that two or more **remaining** applications cover the same positive interval. `apps` contains the complete ranking, ordered by descending duration and then by identifier (JavaScript string order) for ties.
 
-Without `--help`, the command emits one JSON object on stdout with `format: "activitywatch-axi.foreground.v1"` and a `status`:
+In the default mode, the command emits one JSON object on stdout with `format: "activitywatch-axi.foreground.v1"` and a `status`:
 
 | Status | Exit | Summary |
 | --- | --- | --- |
@@ -123,6 +123,14 @@ Without `--help`, the command emits one JSON object on stdout with `format: "act
 Durations are safe integer nanoseconds, preserving sub-millisecond time without display rounding. ActivityWatch's numeric event durations are converted from seconds to the nearest nanosecond before interval arithmetic. A range or event duration that exceeds the safe-integer limit is refused, as is a response with 10,000 or more events. Input errors exit 2 (`VALIDATION_ERROR`). Read errors exit 1, with codes such as `AMBIGUOUS`, `INVALID_DATA`, `INCOMPLETE`, `TIMEOUT`, `DISCONNECTED`, `REDIRECT`, `NOT_FOUND`, and `SERVER`. Consumers should check the exit code, format, and status and not treat a failed or missing read as zero.
 
 The local API query can return raw window records to the CLI in memory. The CLI does not persist those records or emit titles, URLs, event identifiers, or event data. The output still includes application identifiers and should be treated as private activity data.
+
+### Screen activity policy (opt-in)
+
+Use `--screen-activity-policy v1` **instead of** `--exclude-app` for a Taipei day range recorded by the [patched macOS watcher](watcher/README.md). Start at local midnight and end no later than the next midnight. The Screen activity panel uses its current local day; an explicit range also lets the CLI replay a day in a synthetic test.
+
+This mode returns `activitywatch-axi.foreground.v2`. An `ok` result with `appBreakdown: "available"` includes the same complete ranking and overlap flag as v1. An `ok` result with `appBreakdown: "unavailable"` contains only the exact interval-union `totalNs`, with no `apps` or `hasAppOverlap`. This includes cases where an anonymous interval overlaps an identified application. The `empty` and `all-excluded` results have a zero total and an available, empty breakdown. `missing-source` and `error` have no summary.
+
+The policy removes only the approved loginwindow class before unioning the remaining intervals. It does not accept an arbitrary exclude list or infer a classification from an empty application name. A positive interval with missing, unknown, or conflicting classification makes the entire read unavailable. Do not treat a partial day after switching watchers as a whole-day total when older, unclassified intervals remain in the range.
 
 ## Limits
 
