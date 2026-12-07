@@ -19,4 +19,4 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci
-      - run: npm test -- test/e2e.test.js test/review-regressions.test.js test/tui.test.js test/now.test.js
+      - run: npm test -- test/e2e.test.js test/review-regressions.test.js test/tui.test.js test/now.test.js test/foreground.test.js
