@@ -12,6 +12,8 @@ The first version starts, stops, and switches native stopwatch timers, totals on
 
 The dashboard image is cropped from a previously captured native Terminal window using synthetic data. The crop removes the window title for privacy; the displayed product pixels are unchanged. A separate screenshot of the timer workflow is pending manual capture. The cards keep foreground, observed web tabs and manual timers separate, and mark incomplete coverage as unknown or withheld.
 
+A separate downstream `daily-screen-activity` panel integration and its data-minimizing design are documented in [Daily screen activity panel integration](docs/daily-screen-activity.md). The panel itself is not shipped by this repository.
+
 ## Run
 
 Node 24 or newer is required.
