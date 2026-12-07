@@ -1,5 +1,6 @@
 import { AxiError, runAxiCli } from "axi-sdk-js";
 import { parseArgs } from "./args.js";
+import { foreground, formatForegroundError } from "./foreground.js";
 import { clientFrom } from "./options.js";
 import { rulesAdd, rulesExport, rulesPreview, rulesRevert, rulesShow } from "./rules.js";
 import { taskTotals } from "./totals.js";
@@ -15,6 +16,7 @@ Local commands for an ActivityWatch server on this machine.
 Commands:
   timer start|stop|switch|status
   totals
+  foreground
   uncategorized
   rules show|export|preview|add|apply|revert
   views show|add-stopwatch
@@ -53,6 +55,14 @@ Flags:
 --now (or AWAXI_NOW) accepts an ISO 8601 date-time, for example 2026-11-15T00:00:00Z.
 --end is exclusive. Overlapping stored intervals count once.
 Window and AFK time is not added.
+`,
+  foreground: `foreground
+Read-only JSON summary of one host's foreground-window activity.
+
+aw-axi foreground --host <hostname> --start <local-time> --end <local-time> --timezone <zone> --base-url <loopback-url>
+
+Repeat --exclude-app <identifier> to omit full application identifiers, ignoring surrounding whitespace and case.
+The end is exclusive. Durations are integer nanoseconds. No titles, URLs, or raw events are printed.
 `,
   uncategorized: `uncategorized
 App and domain totals that no supplied rule matched.
@@ -106,20 +116,27 @@ The read-compare-write is not atomic with other writers.
 };
 
 export async function main() {
-  if (process.argv.slice(2).includes("--tui")) {
+  const args = process.argv.slice(2);
+  if (args.includes("--tui")) {
     const { runTui } = await import("./tui.js");
-    await runTui(process.argv.slice(2));
+    await runTui(args);
     return;
   }
   await runAxiCli({
-    description: "Operate the local ActivityWatch API: timers, totals, uncategorized time, category rules, and dashboard settings.",
+    description: "Operate the local ActivityWatch API: timers, totals, foreground activity, uncategorized time, category rules, and dashboard settings.",
     version: VERSION,
+    formatError: args[0] === "foreground" ? formatForegroundError : undefined,
     topLevelHelp: TOP_LEVEL_HELP,
     getCommandHelp: (command) => HELP[command] ?? null,
     home: () => home(),
     commands: {
       timer: (args) => timerCommand(args),
       totals: (args) => totalsCommand(args),
+      foreground: (args) => foreground(parseArgs(args, {
+        command: "foreground",
+        flags: { host: "string", start: "string", end: "string", timezone: "string", "base-url": "string", "exclude-app": "repeatable" },
+        required: ["host", "start", "end", "timezone"],
+      })),
       uncategorized: (args) => uncategorizedCommand(args),
       rules: (args) => rulesCommand(args),
       views: (args) => viewsCommand(args),

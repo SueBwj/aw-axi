@@ -1,3 +1,6 @@
+import http from "node:http";
+import https from "node:https";
+import { Readable } from "node:stream";
 import { AxiError } from "axi-sdk-js";
 import { Temporal } from "temporal-polyfill";
 import { numberReplaysExactly, parseReplayJson } from "./json-numbers.js";
@@ -6,7 +9,8 @@ const READ_LIMIT = 10000;
 const inexactStopwatchReplays = new WeakSet();
 export const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-export function createClient(baseUrl, signal, { closeConnection = false } = {}) {
+export function createClient(baseUrl, signal, { closeConnection = false, directConnection = false } = {}) {
+  const send = directConnection ? requestDirect : fetch;
   return {
     baseUrl,
     async request(method, path, { body, mutation = false, expectBody = false, raw = false, parse = JSON.parse } = {}) {
@@ -15,7 +19,7 @@ export function createClient(baseUrl, signal, { closeConnection = false } = {}) 
       try {
         signal?.throwIfAborted();
         const timeout = AbortSignal.timeout(8000);
-        response = await fetch(url, {
+        response = await send(url, {
           method,
           redirect: "error",
           signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -91,6 +95,24 @@ export function createClient(baseUrl, signal, { closeConnection = false } = {}) 
   };
 }
 
+function requestDirect(url, { method, signal, headers, body }) {
+  const transport = url.startsWith("https:") ? https : http;
+  return new Promise((resolve, reject) => {
+    // An independent agent bypasses Node's environment-configured global proxy.
+    const req = transport.request(url, { method, signal, headers, agent: false }, res => {
+      const status = res.statusCode;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.destroy();
+        reject(new Error("ActivityWatch redirected the request"));
+        return;
+      }
+      resolve({ status, ok: status >= 200 && status < 300, body: Readable.toWeb(res) });
+    });
+    req.once("error", reject);
+    req.end(body);
+  });
+}
+
 const NOT_SENT = new Set([
   "ECONNREFUSED",
   "ENOTFOUND",
@@ -164,10 +186,10 @@ function networkError(error, mutation) {
   );
 }
 
-export async function getBuckets(client) {
-  const value = await client.request("GET", "/api/0/buckets/");
+export async function getBuckets(client, { parse, dataError = "SERVER" } = {}) {
+  const value = await client.request("GET", "/api/0/buckets/", { parse });
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new AxiError("ActivityWatch bucket list was not an object", "SERVER");
+    throw new AxiError("ActivityWatch bucket list was not an object", dataError);
   }
   return value;
 }
@@ -301,14 +323,15 @@ async function createStopwatch(client, bucketId) {
   });
 }
 
-export async function queryBucket(client, bucketId, start, end) {
+export async function queryBucket(client, bucketId, start, end, { parse, dataError = "SERVER", singlePeriod = false } = {}) {
   const query = `events = query_bucket(${JSON.stringify(bucketId)});\nRETURN = events;`;
   const period = `${start.toString()}/${end.toString()}`;
   const value = await client.request("POST", "/api/0/query/", {
     body: { timeperiods: [period], query: [query] },
+    parse,
   });
-  if (!Array.isArray(value) || !Array.isArray(value[0])) {
-    throw new AxiError("ActivityWatch query did not return one event list", "SERVER");
+  if (!Array.isArray(value) || !Array.isArray(value[0]) || (singlePeriod && value.length !== 1)) {
+    throw new AxiError("ActivityWatch query did not return one event list", dataError);
   }
   return value[0];
 }

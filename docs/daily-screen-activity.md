@@ -10,7 +10,11 @@ The compact sidebar shows only today's total when a valid record exists. The Eng
 
 ## Integration boundary
 
-The panel implementation uses the installed `aw-axi` 0.1.0 executable through a fixed Node runtime, without shell evaluation. Its configured endpoint is restricted to loopback. The integration validates the expected single-frame response and distinguishes empty data, missing window data, transport/HTTP failures, timeouts, and unexpected output rather than treating them as a successful zero.
+The original panel implementation uses the installed `aw-axi` 0.1.0 executable through a fixed Node runtime, without shell evaluation. Its configured endpoint is restricted to loopback. It validates the expected single-frame response and distinguishes empty data, missing window data, transport/HTTP failures, timeouts, and unexpected output rather than treating them as a successful zero.
+
+The filtered integration targets `aw-axi` 0.2.0 or newer and validates the [`foreground.v1` JSON contract](../README.md#foreground-window-summary). Pass the panel's exact window hostname, one Taipei midnight-to-anchor range, and all three exclusions: `loginwindow`, `loginwindow.app`, and `com.apple.loginwindow`. Match the endpoint to a numeric loopback address. Wait for a positive range at midnight. Do not parse or subtract rows from the legacy dashboard when the command or schema is unavailable.
+
+Use `totalNs` and the first five entries from the complete ranking for the same snapshot. If `hasAppOverlap` is false, the composition remainder is the total minus the five displayed durations; if it is true, use ranked bars without changing the saved visualization preference. Both `empty` and `all-excluded` clear the last value. `missing-source` and failures are not zero. Use a new cache key or an explicit cache version so an unfiltered value cannot reappear after a failed refresh. The panel migration is separate from this CLI's release.
 
 A 30-minute background refresh maintains a compact same-day summary, with a refresh on startup. Application details are fetched when the detail view is requested. Crossing midnight invalidates yesterday's summary immediately. The panel does not change ActivityWatch settings or write activity events.
 

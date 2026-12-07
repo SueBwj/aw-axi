@@ -71,16 +71,17 @@ function posted(state, suffix) {
 
 await mkdir(path.dirname(passingReceipts), { recursive: true });
 
-await check("version is the fast path", async () => {
+await check("version flags report the package version on the fast path", async () => {
+  const { version: packageVersion } = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
   const floor = await timed([process.execPath, "-e", "console.log(1)"]);
   const version = await timed([process.execPath, bin, "--version"]);
-  assert.equal(version.stdout.trim(), "0.1.0");
+  assert.equal(version.stdout.trim(), packageVersion);
   assert.equal(version.code, 0);
   assert.ok(version.ms < Math.max(floor.ms * 8, floor.ms + 200), `version ${version.ms}ms floor ${floor.ms}ms`);
   for (const flag of ["-v", "-V"]) {
     const result = await run([flag]);
     assert.equal(result.code, 0);
-    assert.equal(result.stdout.trim(), "0.1.0");
+    assert.equal(result.stdout.trim(), packageVersion);
   }
   await receipt("version", { ok: true, version_ms: version.ms, floor_ms: floor.ms });
 });

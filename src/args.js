@@ -32,12 +32,12 @@ export function parseArgs(argv, definition) {
         ],
       );
     }
-    if (Object.hasOwn(flags, name)) {
+    const kind = definition.flags[name];
+    if (Object.hasOwn(flags, name) && kind !== "repeatable") {
       throw new AxiError(`Duplicate flag --${name}`, "VALIDATION_ERROR", [
         `Run \`aw-axi ${definition.command} --help\``,
       ]);
     }
-    const kind = definition.flags[name];
     if (kind === "boolean") {
       if (inline !== undefined) {
         throw new AxiError(`--${name} does not take a value`, "VALIDATION_ERROR");
@@ -58,7 +58,8 @@ export function parseArgs(argv, definition) {
     if (inline === "" && NONEMPTY_FLAGS.has(name)) {
       throw new AxiError("--" + name + " requires a nonempty value", "VALIDATION_ERROR");
     }
-    flags[name] = inline;
+    if (kind === "repeatable") (flags[name] ??= []).push(inline);
+    else flags[name] = inline;
   }
   if (positionals.length > 0) {
     if (definition.rejectUnexpected) positionals.forEach(definition.rejectUnexpected);

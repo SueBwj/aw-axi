@@ -4,7 +4,7 @@ An independently maintained local command-line client for [ActivityWatch](https:
 
 The read-only terminal dashboard presents separate cards for observed window, web, AFK and stopwatch data. Availability depends on the buckets and rules present; it is not a complete activity, AFK or category summary.
 
-The first version starts, stops, and switches native stopwatch timers, totals one label, summarizes uncategorized app and domain time, edits explicit category rules, and adds the native Top Stopwatch Events panel to one selected view.
+The CLI starts, stops, and switches native stopwatch timers, totals one label, summarizes foreground-window and uncategorized activity, edits explicit category rules, and adds the native Top Stopwatch Events panel to one selected view.
 
 ## Dashboard
 
@@ -55,6 +55,7 @@ ActivityWatch does not provide a transaction that also covers the browser.
 - `totals` separates stored completed time from the current running elapsed time.
   Overlapping stored intervals are counted once.
   Window and AFK time is not added.
+- [`foreground`](#foreground-window-summary) returns a versioned JSON summary of one host's window events in an explicit time range, with optional exact application exclusions. It does not change the terminal dashboard.
 - `uncategorized` needs `--rules` with coverage `complete`, or the explicit `--server-rules` flag. Rule sets and their active selection must be valid and nonempty. App and observed web-tab totals are separate measures and must not be added together. Conflicting bucket hosts require `--host`. An existing AFK bucket must cover the requested range without gaps or overlaps; incomplete coverage and ambiguous overlapping app or domain identities are refused.
   It prints app names and reduced domains only.
 - `rules` previews and edits explicit legacy rule files. The native path below reads, applies, and restores complete native category documents.
@@ -96,6 +97,32 @@ views_revision=$(node bin/aw-axi.js views show --base-url "$AWAXI_BASE_URL" | se
 node bin/aw-axi.js views add-stopwatch --id "$view_id" --expect "$views_revision" \
   --backup "$views_dir/before-add.json" --base-url "$AWAXI_BASE_URL" --state "$state_dir"
 ```
+
+## Foreground window summary
+
+Pass the exact ActivityWatch bucket hostname, an explicit local start and end, and the timezone. The endpoint must use a numeric loopback host (`127.0.0.1` or `[::1]`). The command connects directly without using a proxy or following redirects. It lists buckets and queries only the matching `currentwindow` bucket; it does not write to the server. For a daily reading, pair local midnight with a single captured end time. At midnight, wait until the end is later than the start.
+
+```sh
+aw-axi foreground --base-url "$AWAXI_BASE_URL" --host "$AW_HOST" \
+  --timezone Asia/Taipei --start 2026-11-16T00:00:00 --end 2026-11-16T10:42:00 \
+  --exclude-app loginwindow --exclude-app loginwindow.app --exclude-app com.apple.loginwindow
+```
+
+Each `--exclude-app` matches the full original application identifier after trimming whitespace and folding case with `toLowerCase()`. There are no built-in exclusions, partial matches, or title matches. Application rows keep the original identifier. Events are clipped to `[start, end)` and matching events are removed before counting. The total counts a time segment only once, and each application counts its own overlapping intervals only once. `hasAppOverlap` indicates that two or more **remaining** applications cover the same positive interval. `apps` contains the complete ranking, ordered by descending duration and then by identifier (JavaScript string order) for ties.
+
+Without `--help`, the command emits one JSON object on stdout with `format: "activitywatch-axi.foreground.v1"` and a `status`:
+
+| Status | Exit | Summary |
+| --- | --- | --- |
+| `ok` | 0 | `totalNs`, `apps` (rows of `app` and `durationNs`), and `hasAppOverlap` |
+| `empty` | 0 | Same fields, with total zero, no rows, and no overlap; no interval had positive duration in the range |
+| `all-excluded` | 0 | Same zero fields; at least one interval was in range but every app matched an exclusion |
+| `missing-source` | 0 | No matching window bucket on the named host; no duration or ranking fields |
+| `error` | 1 or 2 | `code` and optionally `message`, without a partial summary |
+
+Durations are safe integer nanoseconds, preserving sub-millisecond time without display rounding. ActivityWatch's numeric event durations are converted from seconds to the nearest nanosecond before interval arithmetic. A range or event duration that exceeds the safe-integer limit is refused, as is a response with 10,000 or more events. Input errors exit 2 (`VALIDATION_ERROR`). Read errors exit 1, with codes such as `AMBIGUOUS`, `INVALID_DATA`, `INCOMPLETE`, `TIMEOUT`, `DISCONNECTED`, `REDIRECT`, `NOT_FOUND`, and `SERVER`. Consumers should check the exit code, format, and status and not treat a failed or missing read as zero.
+
+The local API query can return raw window records to the CLI in memory. The CLI does not persist those records or emit titles, URLs, event identifiers, or event data. The output still includes application identifiers and should be treated as private activity data.
 
 ## Limits
 
