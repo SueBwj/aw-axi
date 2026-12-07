@@ -29,11 +29,12 @@ tar -xzf "$workspace/source.tar.gz" --strip-components=1 -C "$workspace"
 (cd "$workspace" && patch -F 0 -p1 < "$root/activitywatch-0.14.2.patch")
 swiftc --version
 xcrun --sdk macosx --show-sdk-version
-make -C "$workspace" MACOSX_DEPLOYMENT_TARGET=12.0 build-swift test-swift
+sources=("$workspace/aw_watcher_window/macos.swift" "$workspace/aw_watcher_window/macos_state.swift" "$root/ScreenActivityStore.swift")
+swiftc -target arm64-apple-macosx12.0 "${sources[@]}" -o "$workspace/aw_watcher_window/aw-watcher-window-macos"
+make -C "$workspace" MACOSX_DEPLOYMENT_TARGET=12.0 test-swift
 if [[ ${2:-} == --fixture ]]; then
   swiftc -target arm64-apple-macosx12.0 -D SCREEN_ACTIVITY_FIXTURE \
-    "$workspace/aw_watcher_window/macos.swift" "$workspace/aw_watcher_window/macos_state.swift" \
-    "$root/synthetic.swift" -o "$workspace/$release-fixture"
+    "${sources[@]}" "$root/synthetic.swift" -o "$workspace/$release-fixture"
   mv -- "$workspace/$release-fixture" "$output/$release-fixture"
 fi
 mv -- "$workspace/aw_watcher_window/aw-watcher-window-macos" "$output/$release"

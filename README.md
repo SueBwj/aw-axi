@@ -126,11 +126,11 @@ The local API query can return raw window records to the CLI in memory. The CLI 
 
 ### Screen activity policy (opt-in)
 
-Use `--screen-activity-policy v1` **instead of** `--exclude-app` for a Taipei day range recorded by the [patched macOS watcher](watcher/README.md). Start at local midnight and end no later than the next midnight. The Screen activity panel uses its current local day; an explicit range also lets the CLI replay a day in a synthetic test.
+Use `--screen-activity-policy v1 --screen-activity-store <private-path>` for a Taipei day range recorded by the [patched macOS watcher](watcher/README.md). Do not pass `--exclude-app` or `--base-url` in this mode. It reads the single live producer through a user-private local socket, not an ActivityWatch bucket. Start at local midnight and end no later than the next midnight. The intended panel integration uses its current local day; an explicit range also permits isolated validation.
 
 This mode returns `activitywatch-axi.foreground.v2`. An `ok` result with `appBreakdown: "available"` includes the same complete ranking and overlap flag as v1. An `ok` result with `appBreakdown: "unavailable"` contains only the exact interval-union `totalNs`, with no `apps` or `hasAppOverlap`. This includes cases where an anonymous interval overlaps an identified application. The `empty` and `all-excluded` results have a zero total and an available, empty breakdown. `missing-source` and `error` have no summary.
 
-The policy removes only the approved loginwindow class before unioning the remaining intervals. It does not accept an arbitrary exclude list or infer a classification from an empty application name. A positive interval with missing, unknown, or conflicting classification makes the entire read unavailable. Do not treat a partial day after switching watchers as a whole-day total when older, unclassified intervals remain in the range.
+The policy removes only the approved loginwindow class before unioning the remaining intervals. It does not accept an arbitrary exclude list or infer a classification from an empty application name. Unknown or conflicting intervals, partial-day coverage, and a failed store are unavailable, never a partial total. The separate stream has no titles or URLs and does not enter ActivityWatch exports. The default v1 mode and other commands continue to use the original ActivityWatch source.
 
 ## Limits
 

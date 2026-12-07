@@ -2,6 +2,7 @@ import { AxiError, exitCodeForError } from "axi-sdk-js";
 import { Temporal } from "temporal-polyfill";
 import { createClient, getBuckets, queryBucket } from "./client.js";
 import { baseUrlFrom } from "./options.js";
+import { readScreenActivitySource } from "./screen-activity-source.js";
 import { localToInstant, timeZoneFrom, unionMs as unionIntervals } from "./time.js";
 
 const FORMAT = "activitywatch-axi.foreground.v1";
@@ -37,11 +38,13 @@ export function formatForegroundError(error, policy = false) {
 
 export async function foreground(flags) {
   const policy = flags["screen-activity-policy"] !== undefined;
-  if (policy && (flags["screen-activity-policy"] !== "v1" || flags["exclude-app"] !== undefined)) {
-    throw new AxiError("Use v1 without --exclude-app", "VALIDATION_ERROR");
+  const store = flags["screen-activity-store"];
+  if ((policy && (flags["screen-activity-policy"] !== "v1" || !store ||
+      flags["exclude-app"] !== undefined || flags["base-url"] !== undefined)) || (!policy && store !== undefined)) {
+    throw new AxiError("Use v1 with --screen-activity-store instead of --exclude-app or --base-url", "VALIDATION_ERROR");
   }
-  const baseUrl = baseUrlFrom(flags);
-  if (!["127.0.0.1", "[::1]"].includes(new URL(baseUrl).hostname)) {
+  const baseUrl = policy ? null : baseUrlFrom(flags);
+  if (baseUrl && !["127.0.0.1", "[::1]"].includes(new URL(baseUrl).hostname)) {
     throw new AxiError("foreground requires a loopback IP (127.0.0.1 or [::1])", "VALIDATION_ERROR");
   }
   const timeZone = timeZoneFrom(flags);
@@ -63,20 +66,22 @@ export async function foreground(flags) {
   if (excluded.has("")) throw new AxiError("--exclude-app requires a nonempty app identifier", "VALIDATION_ERROR");
 
   const signal = AbortSignal.timeout(8000);
-  const client = createClient(baseUrl, signal, { directConnection: true });
-  const readOptions = { parse: parseForegroundJson, dataError: DATA_ERROR, singlePeriod: true };
   try {
+    if (policy) {
+      const source = await readScreenActivitySource(store, flags.host, signal);
+      return encode(source ? summarizePolicy(source, start.epochNanoseconds, end.epochNanoseconds) : { status: "missing-source" }, true);
+    }
+    const client = createClient(baseUrl, signal, { directConnection: true });
+    const readOptions = { parse: parseForegroundJson, dataError: DATA_ERROR, singlePeriod: true };
     const buckets = await getBuckets(client, readOptions);
     const bucket = findWindowBucket(buckets, flags.host);
-    if (!bucket) return encode({ status: "missing-source" }, policy);
-    if (policy && !isPolicySource(buckets[bucket], flags.host)) {
-      throw new AxiError("ActivityWatch returned an unexpected screen activity source", DATA_ERROR);
-    }
+    if (!bucket) return encode({ status: "missing-source" });
     // ActivityWatch uses POST for this read-only query. No other bucket is queried.
     const events = await queryBucket(client, bucket, start, end, readOptions);
-    return encode(summarize(events, start.epochNanoseconds, end.epochNanoseconds, excluded, policy), policy);
+    return encode(summarize(events, start.epochNanoseconds, end.epochNanoseconds, excluded));
   } catch (error) {
-    if (signal.aborted) throw new AxiError("ActivityWatch did not complete the foreground read in time", "TIMEOUT");
+    if (signal.aborted) throw new AxiError(policy ? "The local watcher did not complete the read in time" :
+      "ActivityWatch did not complete the foreground read in time", "TIMEOUT");
     throw error;
   }
 }
@@ -107,11 +112,6 @@ function findWindowBucket(buckets, host) {
   return matches[0];
 }
 
-function isPolicySource(bucket, host) {
-  return bucket.id === `aw-watcher-window_${host}` && bucket.client === "aw-watcher-window" &&
-    !Object.hasOwn(bucket.data ?? {}, "$aw.sync.origin");
-}
-
 function normalizeApp(app) {
   return app.trim().toLowerCase();
 }
@@ -135,33 +135,68 @@ function validApp(app) {
   return typeof app === "string" && app.trim() && !/[\u0000-\u001f\u007f-\u009f]/.test(app.trim());
 }
 
-function policyDisposition(data) {
-  if (data === null || typeof data !== "object" || Array.isArray(data) ||
-      data.screenActivityPolicy !== "v1") throw invalidEvent();
-  const disposition = data.screenActivityDisposition;
-  const allowed = disposition === "include"
-    ? ["screenActivityPolicy", "screenActivityDisposition", "app", "title", "url"]
-    : ["screenActivityPolicy", "screenActivityDisposition"];
-  if (Object.keys(data).some(key => !allowed.includes(key))) throw invalidEvent();
-  if (disposition === "include") {
-    if (!validApp(data.app) || LOGINWINDOW.has(normalizeApp(data.app)) ||
-        ["title", "url"].some(key => Object.hasOwn(data, key) && typeof data[key] !== "string")) {
-      throw invalidEvent();
-    }
-  } else if (disposition !== "exclude" && disposition !== "include-anonymous") {
-    throw invalidEvent();
-  }
-  return disposition;
+function invalidPolicyInterval() {
+  return new AxiError("The private screen activity source returned an invalid or unknown interval", DATA_ERROR);
 }
 
-function summarize(events, startNs, endNs, excluded, policy) {
+function policyWindow(window) {
+  if (window === null || typeof window !== "object" || Array.isArray(window)) throw invalidPolicyInterval();
+  const { disposition, app } = window;
+  const fields = Object.keys(window);
+  if (disposition === "include") {
+    if (fields.length !== 2 || !validApp(app) || LOGINWINDOW.has(normalizeApp(app))) throw invalidPolicyInterval();
+  } else if (fields.length !== 1 || (disposition !== "exclude" && disposition !== "include-anonymous")) {
+    throw invalidPolicyInterval();
+  }
+  return window;
+}
+
+function summarizePolicy(source, start, end) {
+  const from = BigInt(source.fromMs) * 1_000_000n;
+  const through = BigInt(source.throughMs) * 1_000_000n;
+  if (from > start || through < end) {
+    throw new AxiError("The local watcher does not cover the requested range", "INCOMPLETE");
+  }
+  const covered = [];
+  const kept = [];
+  const byApp = new Map();
+  let anonymous = false;
+  for (const interval of source.intervals) {
+    if (!Number.isSafeInteger(interval?.startMs) || !Number.isSafeInteger(interval?.endMs) ||
+        Object.keys(interval).length !== 3 || interval.startMs < source.fromMs ||
+        interval.endMs > source.throughMs || interval.startMs >= interval.endMs) throw invalidPolicyInterval();
+    const lower = BigInt(interval.startMs) * 1_000_000n;
+    const upper = BigInt(interval.endMs) * 1_000_000n;
+    const a = lower < start ? start : lower;
+    const b = upper > end ? end : upper;
+    if (b <= a) continue;
+    const window = policyWindow(interval.window);
+    if (covered.length + 1 >= READ_LIMIT) throw new AxiError("Too many intervals to verify a complete read", "INCOMPLETE");
+    const piece = { start: Number(a - start), end: Number(b - start) };
+    covered.push(piece);
+    if (window.disposition === "exclude") continue;
+    kept.push(piece);
+    if (window.disposition === "include-anonymous") anonymous = true;
+    else {
+      if (!byApp.has(window.app)) byApp.set(window.app, []);
+      byApp.get(window.app).push(piece);
+    }
+  }
+  if (source.intervals.length && unionIntervals(covered).union !== Number(end - start)) {
+    throw new AxiError("The local watcher has an unobserved interval in the requested range", "INCOMPLETE");
+  }
+  const totalNs = unionIntervals(kept).union;
+  if (anonymous) return { status: "ok", totalNs, appBreakdown: "unavailable" };
+  return { ...breakdown(totalNs, byApp, covered.length > 0), appBreakdown: "available" };
+}
+
+function summarize(events, startNs, endNs, excluded) {
   if (events.length >= READ_LIMIT) {
     throw new AxiError("Too many window events to verify a complete summary; narrow the range", "INCOMPLETE");
   }
   const intervals = [];
   const byApp = new Map();
   let observed = false;
-  let anonymous = false;
   for (const event of events) {
     const at = eventStartNs(event?.timestamp);
     if (typeof event.duration !== "number" || event.duration < 0) throw invalidEvent();
@@ -172,27 +207,23 @@ function summarize(events, startNs, endNs, excluded, policy) {
     const until = at + BigInt(duration);
     const clippedEnd = until > endNs ? endNs : until;
     if (clippedEnd <= clippedStart) continue;
-    const disposition = policy ? policyDisposition(event.data) : "include";
     const app = event.data?.app;
-    if (!policy && !validApp(app)) throw invalidEvent();
+    if (!validApp(app)) throw invalidEvent();
     observed = true;
-    if (disposition === "exclude" || (!policy && excluded.has(normalizeApp(app)))) continue;
+    if (excluded.has(normalizeApp(app))) continue;
     const piece = { start: Number(clippedStart - startNs), end: Number(clippedEnd - startNs) };
     intervals.push(piece);
-    if (disposition === "include-anonymous") {
-      anonymous = true;
-      continue;
-    }
     if (!byApp.has(app)) byApp.set(app, []);
     byApp.get(app).push(piece);
   }
 
-  const totalNs = unionIntervals(intervals).union;
-  if (anonymous) return { status: "ok", totalNs, appBreakdown: "unavailable" };
+  return breakdown(unionIntervals(intervals).union, byApp, observed);
+}
+
+function breakdown(totalNs, byApp, observed) {
   const apps = Array.from(byApp, ([app, pieces]) => ({ app, durationNs: unionIntervals(pieces).union }))
     .sort((a, b) => b.durationNs - a.durationNs || (a.app < b.app ? -1 : a.app > b.app ? 1 : 0));
   const sumByApp = apps.reduce((sum, row) => sum + BigInt(row.durationNs), 0n);
   const status = apps.length ? "ok" : observed ? "all-excluded" : "empty";
-  return { status, totalNs, ...(policy ? { appBreakdown: "available" } : {}),
-    apps, hasAppOverlap: sumByApp > BigInt(totalNs) };
+  return { status, totalNs, apps, hasAppOverlap: sumByApp > BigInt(totalNs) };
 }

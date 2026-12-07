@@ -62,7 +62,7 @@ Read-only JSON summary of one host's foreground-window activity.
 aw-axi foreground --host <hostname> --start <local-time> --end <local-time> --timezone <zone> --base-url <loopback-url>
 
 Repeat --exclude-app <identifier> to omit full application identifiers, ignoring surrounding whitespace and case.
-Alternatively, pass --screen-activity-policy v1 for a Taipei midnight-based day range recorded by the patched watcher. Do not combine it with --exclude-app.
+Alternatively, pass --screen-activity-policy v1 --screen-activity-store <private-path> for a Taipei day. This reads the patched watcher, not the ActivityWatch HTTP API.
 The end is exclusive. Durations are integer nanoseconds. No titles, URLs, or raw events are printed.
 `,
   uncategorized: `uncategorized
@@ -137,7 +137,7 @@ export async function main() {
       foreground: (args) => foreground(parseArgs(args, {
         command: "foreground",
         flags: { host: "string", start: "string", end: "string", timezone: "string", "base-url": "string",
-          "exclude-app": "repeatable", "screen-activity-policy": "string" },
+          "exclude-app": "repeatable", "screen-activity-policy": "string", "screen-activity-store": "string" },
         required: ["host", "start", "end", "timezone"],
       })),
       uncategorized: (args) => uncategorizedCommand(args),

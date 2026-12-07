@@ -2,34 +2,40 @@
 import io
 import json
 import os
+import re
+import selectors
+import stat
+import subprocess
+import sys
 from contextlib import contextmanager
 from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
-import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from urllib.request import ProxyHandler, build_opener
 
-
 MIDNIGHT = datetime.fromisoformat("2026-11-15T16:00:00+00:00")
+EPOCH_MS = int(MIDNIGHT.timestamp() * 1000)
 BUCKET = "aw-watcher-window_fixture-mac"
 FORMAT = "activitywatch-axi.foreground.v2"
-FLAGS = ("--host", "fixture-mac", "--timezone", "Asia/Taipei", "--screen-activity-policy", "v1")
-MARKER = {"screenActivityPolicy", "screenActivityDisposition"}
-
-
-def offset(timestamp):
-    return (datetime.fromisoformat(timestamp.replace("Z", "+00:00")) - MIDNIGHT).total_seconds()
+FLAGS = ("--host", "fixture-mac", "--timezone", "Asia/Taipei")
+BAD_METADATA = {"foreign-host": {"hostname": "foreign-mac"}, "wrong-type": {"type": "afkstatus"},
+                "wrong-client": {"client": "different-watcher"}, "synced": {"data": {"$aw.sync.origin": None}}}
 
 
 @contextmanager
 def service(scenario):
+    from aw_datastore import get_storage_methods
     from aw_server.server import AWFlask
     from werkzeug.serving import WSGIRequestHandler, make_server
 
-    app = AWFlask("127.0.0.1", testing=True)
+    app = AWFlask("127.0.0.1", testing=True, storage_method=get_storage_methods()["peewee"])
+    if scenario == "existing" or scenario in BAD_METADATA:
+        occupant = {"type": "currentwindow", "hostname": "fixture-mac", "client": "aw-watcher-window"}
+        occupant.update(BAD_METADATA.get(scenario, {}))
+        with app.test_client() as client:
+            assert client.post(f"/api/0/buckets/{BUCKET}", json=occupant, base_url="http://127.0.0.1").status_code == 200
     seen, release = Event(), Event()
     received = []
     failed = False
@@ -48,17 +54,16 @@ def service(scenario):
             return app(environ, respond)
         frame = environ["wsgi.input"].read(int(environ["CONTENT_LENGTH"]))
         environ["wsgi.input"] = io.BytesIO(frame)
-        incoming = json.loads(frame)
-        start = offset(incoming["timestamp"])
-        disposition = incoming["data"]["screenActivityDisposition"]
-        received.append((start, disposition, incoming["data"]))
+        heartbeat = json.loads(frame)
+        start = (datetime.fromisoformat(heartbeat["timestamp"].replace("Z", "+00:00")) - MIDNIGHT).total_seconds()
+        received.append((start, heartbeat["data"]))
         if scenario == "quick" and start == -1:
             seen.set()
             if not release.wait(10):
                 respond("504 Gateway Timeout", [])
                 return []
-        if scenario == "quick" and start == 2 and disposition == "exclude" and not failed:
-            # Commit to the real API, then lose the acknowledgement for this one transition.
+        if scenario == "quick" and start == 7 and not failed:
+            # Commit the ordinary heartbeat, then lose its acknowledgement.
             failed = True
             return app(environ, lambda status, headers, exc_info=None: respond(
                 "503 Service Unavailable" if status.startswith("200 ") else status, headers, exc_info))
@@ -70,7 +75,7 @@ def service(scenario):
 
     with make_server("127.0.0.1", 0, serve, threaded=True, request_handler=Quiet) as server:
         assert server.server_port != 5600
-        thread = Thread(target=server.serve_forever)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}", received
@@ -85,69 +90,145 @@ def local_json(url):
         return json.load(response)
 
 
-def read_cli(node, base, start="2026-11-16", end="2026-11-16T00:00:07"):
+def legacy_command(node, command, base, extra, start="2026-11-16", end="2026-11-16T00:00:07"):
+    return cli(node, [*command, "--base-url", base, *FLAGS, "--start", start, "--end", end, *extra])
+
+
+def cli(node, args):
     bin_path = Path(__file__).resolve().parents[1] / "bin/aw-axi.js"
-    result = subprocess.run([node, str(bin_path), "foreground", *FLAGS, "--base-url", base,
-                             "--start", start, "--end", end], check=False, capture_output=True, text=True, timeout=12)
-    assert not result.stderr and "FIXTURE_PRIVATE" not in result.stdout
-    return result.returncode, json.loads(result.stdout)
+    completed = subprocess.run([node, str(bin_path), *args], capture_output=True, text=True, timeout=12,
+                               env={**os.environ, "COLUMNS": "100"})
+    assert not completed.stderr and "FIXTURE_PRIVATE" not in completed.stdout
+    return completed.returncode, completed.stdout
 
 
-def check(scenario, watcher, node):
+def read_cli(node, options, start="2026-11-16", end="2026-11-16T00:00:07"):
+    exit_code, stdout = cli(node, ["foreground", *FLAGS, *options, "--start", start, "--end", end])
+    return exit_code, json.loads(stdout)
+
+
+def check_legacy_readers(node, base, rules_path):
+    code, tui = legacy_command(node, ["--tui", "--once"], base, ["--now", "2026-11-16T00:00:07+08:00"])
+    assert code == 0 and re.search(r"foreground union\s+7s", tui), tui
+    rules = {"format": "activitywatch-axi.rules.v1", "coverage": "complete", "active_set_ids": ["default"], "classes": [],
+             "category_sets": [{"id": "default", "categories": [{"name": ["Writing"],
+                 "rule": {"type": "regex", "regex": "^Notes$"}}]}]}
+    rules_path.write_text(json.dumps(rules))
+    code, uncategorized = legacy_command(node, ["uncategorized"], base, ["--rules", str(rules_path)])
+    assert code == 0 and "Fixture Editor,7" in uncategorized and "(empty)" not in uncategorized, uncategorized
+    print("Legacy TUI foreground union: 7s; uncategorized: Fixture Editor,7")
+
+
+def v2_options(store):
+    return ("--screen-activity-policy", "v1", "--screen-activity-store", str(store))
+
+
+@contextmanager
+def running_fixture(binary, base, scenario, store):
+    proc = subprocess.Popen([binary, base, scenario, str(store)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env={**os.environ, "LOG_LEVEL": "DEBUG"})
+    try:
+        if scenario in BAD_METADATA:
+            stdout, stderr = proc.communicate(timeout=15)
+            assert proc.returncode == 1 and b"refused an existing bucket" in stdout, stderr.decode()
+            yield stdout
+            return
+        output = b""
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while b"READY\n" not in output:
+                assert selector.select(timeout=15), "fixture failed to become ready"
+                chunk = os.read(proc.stdout.fileno(), 8192)
+                if not chunk:
+                    stderr = proc.stderr.read().decode()
+                    raise AssertionError(f"fixture stopped before ready: {stderr}")
+                output += chunk
+        assert b"FIXTURE_PRIVATE" not in output and b"Fixture Editor" not in output
+        yield output
+        proc.stdin.close()
+        proc.wait(timeout=10)
+        assert proc.returncode == 0 and not proc.stderr.read()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            stream.close()
+
+
+def check(scenario, watcher, node, store):
     with service(scenario) as (base, received):
+        # The packaged release stamps a product label; the fixed archive supplies the API implementation.
         info = local_json(f"{base}/api/0/info")
-        # The bundle packaging rewrites the source's info label; it is not an API version.
         assert version("aw-server") == "0.14.0" and info["version"] == "v0.13.2" and info["testing"] is True
-        run = subprocess.run([watcher, base, scenario], capture_output=True, check=True, text=True, timeout=20,
-                             env={**os.environ, "LOG_LEVEL": "DEBUG"})
-        assert not run.stderr
-        assert "FIXTURE_PRIVATE" not in run.stdout and "Fixture Editor" not in run.stdout
-        print(run.stdout, end="")
-        for _, disposition, data in received:
-            if disposition == "include":
-                assert data == {"screenActivityPolicy": "v1", "screenActivityDisposition": "include",
-                                "app": "Fixture Editor", "title": "excluded"}
+        with running_fixture(watcher, base, scenario, store) as output:
+            if scenario in BAD_METADATA:
+                assert not received and not local_json(f"{base}/api/0/buckets/{BUCKET}/events")
+                print(f"Existing bucket refused before heartbeat: {scenario}")
+                return
+            assert set(local_json(f"{base}/api/0/buckets/")) == {BUCKET}
+            for _, event in received:
+                assert event in ({"app": "Fixture Editor", "title": "excluded"}, {"app": "", "title": ""})
+            baseline_exit, baseline = read_cli(node, ("--base-url", base, "--exclude-app", "Unrelated legacy filter"))
+            assert baseline_exit == 0 and baseline == {"format": "activitywatch-axi.foreground.v1", "status": "ok",
+                "totalNs": 7_000_000_000, "apps": [{"app": "Fixture Editor", "durationNs": 7_000_000_000}], "hasAppOverlap": False}
+            if scenario in {"exclude", "anonymous"}:
+                check_legacy_readers(node, base, store.parent / "rules.json")
+            snapshot_path = store / "state.json"
+            assert stat.S_IMODE(store.stat().st_mode) == 0o700 and stat.S_IMODE(snapshot_path.stat().st_mode) == 0o600
+            assert sum(item.stat().st_size for item in store.iterdir() if item.is_file()) <= 16 * 1024 * 1024
+            snapshot = json.loads(snapshot_path.read_bytes())
+            frames = [((part["startMs"] - EPOCH_MS) / 1000, (part["endMs"] - EPOCH_MS) / 1000, part["window"]["disposition"])
+                      for part in snapshot["intervals"]]
+            for part in snapshot["intervals"]:
+                fields = part["window"]
+                assert fields == ({"disposition": "include", "app": "Fixture Editor"} if fields["disposition"] == "include"
+                                  else {"disposition": fields["disposition"]})
+            if scenario == "quick":
+                assert frames == [(-1, 2, "include"), (2, 2.25, "exclude"), (2.25, 4, "include"), (4, 7, "exclude")]
+                assert [at for at, _ in received] == [-1, 7, 7] and b"retrying" in output
+            elif scenario == "gap":
+                assert frames == [(-1, 1, "include"), (1, 35, "unknown"), (35, 40, "include"), (40, 72, "unknown")]
+            elif scenario.startswith("long-"):
+                disposition = {"exclude": "exclude", "anonymous": "include-anonymous", "unknown": "unknown"}[scenario[5:]]
+                assert frames == [(-86400, 7, disposition)]
+                _, past = read_cli(node, v2_options(store), start="2026-11-14", end="2026-11-15")
+                assert past["code"] == "INCOMPLETE"
+            exit_code, result = read_cli(node, v2_options(store))
+            if scenario in {"unknown", "gap", "long-unknown", "capacity", "failure", "partial"}:
+                assert exit_code == 1 and result["status"] == "error"
+                assert result["code"] == ("INCOMPLETE" if scenario in {"capacity", "failure", "partial"} else "INVALID_DATA")
+                assert not {"totalNs", "apps", "appBreakdown"} & result.keys()
+            elif scenario in {"anonymous", "long-anonymous"}:
+                assert exit_code == 0 and result == {"format": FORMAT, "status": "ok", "totalNs": 7_000_000_000,
+                                                      "appBreakdown": "unavailable"}
+            elif scenario == "long-exclude":
+                assert exit_code == 0 and result == {"format": FORMAT, "status": "all-excluded", "totalNs": 0,
+                    "apps": [], "appBreakdown": "available", "hasAppOverlap": False}
             else:
-                assert set(data) == MARKER
-
-        stored = local_json(f"{base}/api/0/buckets/{BUCKET}/events")
-        frames = sorted((offset(event["timestamp"]), event["duration"], event["data"]["screenActivityDisposition"])
-                        for event in stored if event["duration"] > 0)
-        for event in stored:
-            assert "FIXTURE_PRIVATE" not in json.dumps(event)
-            if event["data"]["screenActivityDisposition"] != "include":
-                assert set(event["data"]) == MARKER
-
-        flag = {"exclude": "exclude", "anonymous": "include-anonymous", "unknown": "unknown"}
-        if scenario == "quick":
-            assert frames == [(-1, 3, "include"), (2, 0.25, "exclude"), (2.25, 1.75, "include"), (4, 3, "exclude")], frames
-            assert [(start, disp) for start, disp, _ in received if start == 2] == [
-                (2, "include"), (2, "exclude"), (2, "exclude")]
-            assert "retrying" in run.stdout
-            prior_exit, prior = read_cli(node, base, "2026-11-15", "2026-11-16")
-            assert prior_exit == 0 and prior["totalNs"] == 1_000_000_000
-        else:
-            assert frames == [(-1, 5, "include"), (4, 3, flag[scenario])], frames
-        exit_code, result = read_cli(node, base)
-        if scenario == "unknown":
-            assert exit_code == 1 and result["code"] == "INVALID_DATA" and result["status"] == "error"
-            assert not {"totalNs", "apps", "appBreakdown"} & result.keys()
-        elif scenario == "anonymous":
-            assert exit_code == 0 and result == {"format": FORMAT, "status": "ok", "totalNs": 7_000_000_000,
-                                                  "appBreakdown": "unavailable"}
-        else:
-            total = 3_750_000_000 if scenario == "quick" else 4_000_000_000
-            assert exit_code == 0 and result == {"format": FORMAT, "status": "ok", "totalNs": total,
-                "apps": [{"app": "Fixture Editor", "durationNs": total}], "appBreakdown": "available", "hasAppOverlap": False}
-        print(json.dumps({"scenario": scenario, "server": "Python /api/0 (in memory)",
-                          "infoVersion": info["version"], "stored": frames, "cliExit": exit_code, "cli": result},
-                         sort_keys=True))
+                total = 3_750_000_000 if scenario == "quick" else 4_000_000_000
+                assert exit_code == 0 and result == {"format": FORMAT, "status": "ok", "totalNs": total,
+                    "apps": [{"app": "Fixture Editor", "durationNs": total}], "appBreakdown": "available", "hasAppOverlap": False}
+            if scenario == "on-read":
+                assert snapshot["throughMs"] == EPOCH_MS + 4000
+                assert json.loads(snapshot_path.read_bytes())["throughMs"] == EPOCH_MS + 7000
+            if scenario in {"failure", "capacity"}:
+                assert b"stopped accepting observations" in output
+                old_exit, old = read_cli(node, v2_options(store), end="2026-11-16T00:00:01")
+                assert old_exit == 1 and old["code"] == "INCOMPLETE" and "totalNs" not in old
+            print(json.dumps({"scenario": scenario, "legacyTotalNs": baseline["totalNs"], "privateIntervals": frames,
+                              "cliExit": exit_code, "cli": result}, sort_keys=True))
+        if scenario == "exclude":
+            exit_code, stopped = read_cli(node, v2_options(store))
+            assert "totalNs" not in stopped and (stopped["status"] == "missing-source" or exit_code == 1)
 
 
 if __name__ == "__main__":
     watcher, node = map(os.path.abspath, sys.argv[1:3])
-    with TemporaryDirectory(prefix="watcher-fixture-", dir=sys.argv[3]) as scratch:
-        os.environ.update(HOME=scratch, AW_PROFILE="screen-activity-fixture", AWAXI_REFUSE_5600="1",
-                          XDG_DATA_HOME=scratch, XDG_CONFIG_HOME=scratch, XDG_CACHE_HOME=scratch)
-        for case in ("exclude", "anonymous", "unknown", "quick"):
-            check(case, watcher, node)
+    cases = sys.argv[4:] or ("exclude", "anonymous", "unknown", "quick", "gap", "long-exclude", "long-anonymous", "long-unknown",
+                            "capacity", "failure", "partial", "on-read", "existing", *BAD_METADATA)
+    for case in cases:
+        with TemporaryDirectory(prefix="i-", dir=sys.argv[3]) as scratch:
+            os.environ.update(HOME=scratch, AW_PROFILE="screen-activity-fixture", AWAXI_REFUSE_5600="1",
+                              XDG_DATA_HOME=scratch, XDG_CONFIG_HOME=scratch, XDG_CACHE_HOME=scratch)
+            check(case, watcher, node, Path(scratch) / "d")

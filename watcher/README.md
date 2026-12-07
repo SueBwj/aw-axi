@@ -1,41 +1,43 @@
 # Screen activity watcher for ActivityWatch 0.14.2
 
-This is an MPL-2.0 patch for the upstream Swift watcher, not an ActivityWatch distribution. The [0.14.2 release tree](https://github.com/ActivityWatch/activitywatch/tree/v0.14.2) pins the watcher to `12000f58d16b8fc1376af42755c688b3d7157280`. The build script checks the downloaded source archive before applying the patch. It builds a separate arm64 macOS binary with deployment target 12.0 and runs upstream `make test-swift`. It prints the compiler and SDK versions and the output checksum; keep those with the artifact and this repository's commit. It does not install, launch, or sign the watcher with a Keychain identity.
+This MPL-2.0 patch targets the Swift watcher pinned by the [ActivityWatch 0.14.2 release tree](https://github.com/ActivityWatch/activitywatch/tree/v0.14.2) at `12000f58d16b8fc1376af42755c688b3d7157280`. The build checks the source archive, compiles the separate watcher for arm64 macOS (deployment target 12.0), and runs upstream `make test-swift`. It prints the SDK, compiler version and binary checksum. Keep those with the artifact and this repository's commit. The build does not install, launch, or sign the watcher with a Keychain identity.
 
 ```sh
 bash watcher/build.sh "$output_dir"
 ```
 
-The resulting `aw-watcher-window-screen-activity-v1` preserves the Swift watcher's permission check and run loop. The new recording policy is enabled only when its launcher passes `--screen-activity-policy-v1` after the upstream origin, bucket, hostname and client arguments. It expects a numeric HTTP loopback origin with an explicit port, the `aw-watcher-window` client, and its standard `aw-watcher-window_<hostname>` bucket. It preserves the upstream global and regex title rules, including removal of the URL when the title is excluded. It accepts no app filter other than the exact policy regex `\A\s*(?:loginwindow(?:\.app)?|com\.apple\.loginwindow)\s*\z`; the policy refuses research mode rather than change how it hides data. Do not remove or replace existing filters to make a setup fit.
+## Two sources from one watcher
 
-Before switching any installation, confirm its actual path, runtime, filter behavior and permissions separately. A synthetic test with the upstream service does not verify an installed service, bundled permissions, or private rules. Do not modify a signed ActivityWatch bundle. A rollout needs exactly one window watcher writing to the standard bucket; a second same-host window bucket makes the v2 read ambiguous. Stop the replacement and restore the original launch configuration to roll back. No historical events should be deleted, rewritten, or backfilled.
+The normal watcher keeps its original ActivityWatch `currentwindow` bucket and existing title protection. To add the private source, the launcher passes `--screen-activity-policy-v1 --screen-activity-store <absolute-path>` after the upstream origin, bucket, hostname and client arguments. Use a user-owned, unsynced local directory, with an existing parent and a short enough full path for a Unix socket. The watcher creates the final directory with mode `0700`; it refuses a non-private directory. Only the live producer serves the private file over its socket. The legacy ActivityWatch origin must be numeric HTTP loopback with an explicit port. The watcher checks that a preexisting standard window bucket belongs to that client and host before sending it a heartbeat.
 
-## Stored classification
+The new stream is not an ActivityWatch bucket. It is not sent to ActivityWatch and does not join its queries, exports, or sync. Existing `foreground.v1`, TUI and `uncategorized` readers still see the original shape and limitations. For example, v1 cannot make a total when its original input contains a positive-duration private window with a blank app. No synthetic app name is added for that case. The new producer and reader do not use v1 as a fallback.
 
-In policy mode every observation carries `data.screenActivityPolicy: "v1"` and one `data.screenActivityDisposition`:
+The existing `--exclude-title` and `--exclude-titles` options continue to strip the source title and URL from legacy heartbeats. The private stream never stores either field. The policy accepts no app filter other than the exact approved regex `\A\s*(?:loginwindow(?:\.app)?|com\.apple\.loginwindow)\s*\z`; it refuses research mode rather than change how that mode hides data. Do not remove existing filters to make a setup fit.
 
-| Disposition | Meaning | Other payload fields |
+## Private intervals
+
+| Classification | Meaning | Further activity data |
 | --- | --- | --- |
-| `include` | A known application outside the fixed loginwindow class | `app` and optional `title`, `url`, subject to existing title rules |
-| `include-anonymous` | The watcher can determine that the identity is outside the fixed class, but its existing privacy path withholds the identity | None |
-| `exclude` | The watcher identified `loginwindow`, `loginwindow.app`, or `com.apple.loginwindow` | None |
-| `unknown` | Available identity is missing or conflicts; the observation cannot establish eligibility | None |
+| `include` | A known application outside the fixed loginwindow class | The already-visible application name |
+| `include-anonymous` | The watcher knows the identity is outside the fixed class, but its privacy handling withholds it | None |
+| `exclude` | An exact `loginwindow`, `loginwindow.app`, or `com.apple.loginwindow` identity | None |
+| `unknown` | Available identity conflicts, is missing, or an observation gap makes the time unverifiable | None |
 
-Exact, case-insensitive alias checks run before reading window titles or browser tabs. A recognized system bundle ID wins over a localized name; a name matching an alias but a nonmatching bundle ID is insufficient. A non-alias name alone cannot safely classify a hidden sample. A marker has no app, title, URL, PID, hash or pseudonym. The CLI does not accept caller-supplied aliases for this policy.
+Alias checks are case-insensitive and use the bundle identifier and trimmed display name before privacy handling. A recognized system bundle identifier takes precedence over a localized name. A name matching an alias but a nonmatching bundle identifier is insufficient. A non-alias name alone cannot safely classify a hidden sample. The new stream includes no bundle identifiers, PIDs, hashes, or pseudonyms.
 
-Classified transitions close the previous heartbeat at the observation boundary before starting the next one, including when it follows within the ordinary debounce window. The sender retains order and retries a failed open without repeating an acknowledged close. No duration is extrapolated beyond the last observation. A lost queue span becomes an unknown interval rather than extending a kept state over missed transitions. The CLI refuses positive unknown and unmarked intervals. A switch during a Taipei day can therefore leave that day unavailable; it does not establish historical coverage.
+The private producer closes intervals at the capture time and does not bridge a known gap. It records sleep or an overdue observation as unknown. Its snapshot keeps only the current and prior Taipei day while it runs. Snapshot and staging file share a 16 MiB bound. Write failure, over-capacity state, invalid ownership, lost coverage, and an inactive producer do not yield an older total. On restart, the time since the last saved observation is unknown; do not assume the transition day is available. Stopping the watcher prevents further writes; it does not erase existing data.
+
+Before switching a real installation, confirm its actual runtime, private rule behavior and permissions separately. Do not replace anything inside a signed ActivityWatch bundle, overwrite existing settings, or start a second foreground writer. Roll back by stopping the replacement and restoring the original launch configuration, without modifying ActivityWatch history.
 
 ## Isolated validation
 
-The fixture builds a separate entry point that does not launch the real foreground collector or ask for system permissions. It feeds synthetic observations through the same classifier, title filters, encoding and ordered sender. It uses the fixed Python server and core commits from the ActivityWatch release tree, checksum-verified by `prepare-python.sh`. The source checkout's `/api/0/info` response may report a different product label from the bundled release; it is not a separate API version.
-
-With Python 3.12, `uv`, the requested Node runtime and the CLI's locked npm dependencies installed:
+With Python 3.12, `uv`, Node 24 and the CLI's locked npm dependencies installed:
 
 ```sh
 bash watcher/build.sh "$output_dir" --fixture
 bash watcher/prepare-python.sh "$output_dir"
 "$output_dir/python/bin/python" watcher/synthetic.py \
-  "$output_dir/aw-watcher-window-screen-activity-v1-fixture" "$(command -v node)" "$output_dir"
+  "$output_dir/aw-watcher-window-screen-activity-v1-fixture" "$(command -v node)" "$short_scratch_dir"
 ```
 
-This starts the Python v0 API on an ephemeral numeric loopback port in a scratch home with an in-memory datastore. It checks the 4-second and 7-second outcomes, the unknown failure, and a short exclusion between identical kept applications after a simulated lost response. It also verifies a Taipei midnight split and confirms that private fixture strings never reach the API payload, persisted events, logs, or CLI output. The fixture binary and Python environment are not release artifacts.
+The fixture has a separate executable entry and does not read the real foreground or ask for OS permissions. It runs synthetic browser observations through the production adapter, writes a temporary private stream, and sends legacy heartbeats to the fixed Python API v0 with its default Peewee storage in a disposable home. It checks the two exact 4/7-second results, unknown refusal, a 250 ms exclusion between identical apps, the old sender during a lost acknowledgement, a gap and long intervals spanning Taipei dates, unsuccessful writes, the storage limit and unsafe existing buckets. The fixture and Python environment are not release artifacts. The source archive's `info` product label is not an independent API version.

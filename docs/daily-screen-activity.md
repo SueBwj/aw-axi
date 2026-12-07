@@ -12,19 +12,25 @@ The compact sidebar shows only today's total when a valid record exists. The Eng
 
 The original panel implementation uses the installed `aw-axi` 0.1.0 executable through a fixed Node runtime, without shell evaluation. Its configured endpoint is restricted to loopback. It validates the expected single-frame response and distinguishes empty data, missing window data, transport/HTTP failures, timeouts, and unexpected output rather than treating them as a successful zero.
 
-The filtered integration targets `aw-axi` 0.2.0 or newer and validates the [`foreground.v1` JSON contract](../README.md#foreground-window-summary). Pass the panel's exact window hostname, one Taipei midnight-to-anchor range, and all three exclusions: `loginwindow`, `loginwindow.app`, and `com.apple.loginwindow`. Match the endpoint to a numeric loopback address. Wait for a positive range at midnight. Do not parse or subtract rows from the legacy dashboard when the command or schema is unavailable.
+The historical filtered integration targets `aw-axi` 0.2.0 and the [`foreground.v1` JSON contract](../README.md#foreground-window-summary). That integration queries the original numeric loopback source and passes three `--exclude-app` flags: `loginwindow`, `loginwindow.app`, and `com.apple.loginwindow`. It cannot judge an empty application name. Its cached value and error handling do not carry into the v2 integration.
 
-Use `totalNs` and the first five entries from the complete ranking for the same snapshot. If `hasAppOverlap` is false, the composition remainder is the total minus the five displayed durations; if it is true, use ranked bars without changing the saved visualization preference. Both `empty` and `all-excluded` clear the last value. `missing-source` and failures are not zero. Use a new cache key or an explicit cache version so an unfiltered value cannot reappear after a failed refresh. The panel migration is separate from this CLI's release.
+For the planned [v2 integration](../README.md#screen-activity-policy-opt-in), pass the exact host, one positive `Asia/Taipei` midnight-to-anchor range, and `--screen-activity-policy v1 --screen-activity-store <private-path>`. Do not pass legacy exclusion or HTTP endpoint flags. v2 reads one live private watcher and never uses the old ActivityWatch bucket as a fallback. The panel migration is separate from this CLI's release.
+
+On `ok`, use `totalNs` from that snapshot. Only when `appBreakdown` is `available` may the panel show the top five apps and visualizations. If `hasAppOverlap` is false, the composition remainder is the total minus the displayed durations; if true, use ranked bars without changing the saved preference. With `appBreakdown: "unavailable"`, show only the exact summary and detail total, with no app rows or distribution and no change to the saved preference.
+
+For v2, `all-excluded` is a known zero; `empty` is no record. `missing-source`, unknown or malformed data, a failed write, and incomplete coverage do not report zero or keep an earlier value visible. Change the cache version so errors and day changes cannot resurrect v1 or same-day invalidated values. Do not label a partial day after switching collectors as a whole-day result.
 
 A 30-minute background refresh maintains a compact same-day summary, with a refresh on startup. Application details are fetched when the detail view is requested. Crossing midnight invalidates yesterday's summary immediately. The panel does not change ActivityWatch settings or write activity events.
 
 ## Data minimization
 
-The summary is limited to the day, status, deduplicated foreground duration, read time, and a valid same-day last value. It does not persist application names, window titles, or URLs. Application names are returned only on demand for the bounded detail list; titles and URLs are not part of the panel display. Error logging must not include activity payloads or those identifiers.
+The summary is limited to the day, status, deduplicated foreground duration, and read time. A retained same-day stale value belongs to the historical behavior, not to v2. It does not persist application names, window titles, or URLs. Application names are returned only on demand for the bounded detail list; titles and URLs are not part of the panel display. Error logging must not include activity payloads or those identifiers.
 
 This contract describes the panel implementation's intended data handling, not a claim that ActivityWatch itself contains no detailed activity records. Users should treat their ActivityWatch server and its underlying data as private.
 
-## States
+## Historical panel states
+
+This table describes the original integration. Apply the v2 state and cache rules above when migrating.
 
 | Condition | Sidebar | Detail behavior |
 | --- | --- | --- |
