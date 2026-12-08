@@ -152,6 +152,7 @@ function policyWindow(window) {
 }
 
 function summarizePolicy(source, start, end) {
+  if (source.status === "empty") return { ...breakdown(0, new Map(), false), appBreakdown: "available" };
   const from = BigInt(source.fromMs) * 1_000_000n;
   const through = BigInt(source.throughMs) * 1_000_000n;
   if (from > start || through < end) {
@@ -159,6 +160,7 @@ function summarizePolicy(source, start, end) {
   }
   const covered = [];
   const kept = [];
+  const excluded = [];
   const byApp = new Map();
   let anonymous = false;
   for (const interval of source.intervals) {
@@ -174,7 +176,10 @@ function summarizePolicy(source, start, end) {
     if (covered.length + 1 >= READ_LIMIT) throw new AxiError("Too many intervals to verify a complete read", "INCOMPLETE");
     const piece = { start: Number(a - start), end: Number(b - start) };
     covered.push(piece);
-    if (window.disposition === "exclude") continue;
+    if (window.disposition === "exclude") {
+      excluded.push(piece);
+      continue;
+    }
     kept.push(piece);
     if (window.disposition === "include-anonymous") anonymous = true;
     else {
@@ -182,10 +187,13 @@ function summarizePolicy(source, start, end) {
       byApp.get(window.app).push(piece);
     }
   }
-  if (source.intervals.length && unionIntervals(covered).union !== Number(end - start)) {
+  const coverage = unionIntervals(covered).union;
+  const totalNs = unionIntervals(kept).union;
+  // The sum double-counts only time observed with both eligibility decisions.
+  if (coverage < totalNs + unionIntervals(excluded).union) throw invalidPolicyInterval();
+  if (coverage !== Number(end - start)) {
     throw new AxiError("The local watcher has an unobserved interval in the requested range", "INCOMPLETE");
   }
-  const totalNs = unionIntervals(kept).union;
   if (anonymous) return { status: "ok", totalNs, appBreakdown: "unavailable" };
   return { ...breakdown(totalNs, byApp, covered.length > 0), appBreakdown: "available" };
 }

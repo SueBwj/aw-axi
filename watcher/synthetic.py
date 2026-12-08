@@ -107,7 +107,7 @@ def read_cli(node, options, start="2026-11-16", end="2026-11-16T00:00:07"):
     return exit_code, json.loads(stdout)
 
 
-def check_legacy_readers(node, base, rules_path):
+def check_legacy_readers(node, base, rules_path, confirmed_private=False):
     code, tui = legacy_command(node, ["--tui", "--once"], base, ["--now", "2026-11-16T00:00:07+08:00"])
     assert code == 0 and re.search(r"foreground union\s+7s", tui), tui
     rules = {"format": "activitywatch-axi.rules.v1", "coverage": "complete", "active_set_ids": ["default"], "classes": [],
@@ -115,8 +115,12 @@ def check_legacy_readers(node, base, rules_path):
                  "rule": {"type": "regex", "regex": "^Notes$"}}]}]}
     rules_path.write_text(json.dumps(rules))
     code, uncategorized = legacy_command(node, ["uncategorized"], base, ["--rules", str(rules_path)])
-    assert code == 0 and "Fixture Editor,7" in uncategorized and "(empty)" not in uncategorized, uncategorized
-    print("Legacy TUI foreground union: 7s; uncategorized: Fixture Editor,7")
+    if confirmed_private:
+        assert code == 0 and "(empty),3" in uncategorized, uncategorized
+        print("Legacy positive private interval: v1 unavailable; TUI 7s; uncategorized empty app 3s")
+    else:
+        assert code == 0 and "Fixture Editor,7" in uncategorized and "(empty)" not in uncategorized, uncategorized
+        print("Legacy TUI foreground union: 7s; uncategorized: Fixture Editor,7")
 
 
 def v2_options(store):
@@ -156,6 +160,23 @@ def running_fixture(binary, base, scenario, store):
             stream.close()
 
 
+def check_start_refused(binary, base, store, received, message):
+    count = len(received)
+    child = subprocess.run([binary, base, "existing", str(store)], capture_output=True, text=True, timeout=12)
+    assert child.returncode == 1 and message in child.stdout, child.stderr
+    assert len(received) == count
+
+
+@contextmanager
+def grant_fixture_acl(path, privileges):
+    assert os.getuid() == path.stat().st_uid
+    subprocess.run(["/bin/chmod", "+a", f"everyone allow {privileges}", str(path)], check=True, capture_output=True)
+    try:
+        yield
+    finally:
+        subprocess.run(["/bin/chmod", "-N", str(path)], check=True, capture_output=True)
+
+
 def check(scenario, watcher, node, store):
     with service(scenario) as (base, received):
         # The packaged release stamps a product label; the fixed archive supplies the API implementation.
@@ -168,20 +189,34 @@ def check(scenario, watcher, node, store):
                 return
             assert set(local_json(f"{base}/api/0/buckets/")) == {BUCKET}
             for _, event in received:
-                assert event in ({"app": "Fixture Editor", "title": "excluded"}, {"app": "", "title": ""})
+                assert event in ({"app": "Fixture Editor", "title": "excluded"}, {"app": "Fixture Editor", "title": ""},
+                                 {"app": "", "title": ""})
             baseline_exit, baseline = read_cli(node, ("--base-url", base, "--exclude-app", "Unrelated legacy filter"))
-            assert baseline_exit == 0 and baseline == {"format": "activitywatch-axi.foreground.v1", "status": "ok",
-                "totalNs": 7_000_000_000, "apps": [{"app": "Fixture Editor", "durationNs": 7_000_000_000}], "hasAppOverlap": False}
-            if scenario in {"exclude", "anonymous"}:
-                check_legacy_readers(node, base, store.parent / "rules.json")
+            if scenario == "anonymous":
+                assert baseline_exit == 1 and baseline["code"] == "INVALID_DATA" and "totalNs" not in baseline
+                old_events = local_json(f"{base}/api/0/buckets/{BUCKET}/events")
+                assert any(event["duration"] == 3 and event["data"] == {"app": "", "title": ""} for event in old_events)
+            else:
+                assert baseline_exit == 0 and baseline == {"format": "activitywatch-axi.foreground.v1", "status": "ok",
+                    "totalNs": 7_000_000_000, "apps": [{"app": "Fixture Editor", "durationNs": 7_000_000_000}], "hasAppOverlap": False}
+            if scenario in {"exclude", "anonymous", "mode-unavailable"}:
+                check_legacy_readers(node, base, store.parent / "rules.json", confirmed_private=scenario == "anonymous")
             snapshot_path = store / "state.json"
-            assert stat.S_IMODE(store.stat().st_mode) == 0o700 and stat.S_IMODE(snapshot_path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(store.stat().st_mode) == 0o700
+            if scenario in {"failure-expiry", "empty"}:
+                assert not snapshot_path.exists()
+                snapshot = {"intervals": []}
+            else:
+                assert stat.S_IMODE(snapshot_path.stat().st_mode) == 0o600
+                snapshot = json.loads(snapshot_path.read_bytes())
             assert sum(item.stat().st_size for item in store.iterdir() if item.is_file()) <= 16 * 1024 * 1024
-            snapshot = json.loads(snapshot_path.read_bytes())
             frames = [((part["startMs"] - EPOCH_MS) / 1000, (part["endMs"] - EPOCH_MS) / 1000, part["window"]["disposition"])
                       for part in snapshot["intervals"]]
             for part in snapshot["intervals"]:
                 fields = part["window"]
+                if scenario == "io-pressure" and part["startMs"] == EPOCH_MS + 1000:
+                    assert fields["disposition"] == "include" and len(fields["app"]) == 7 * 1024 * 1024 + 32
+                    continue
                 assert fields == ({"disposition": "include", "app": "Fixture Editor"} if fields["disposition"] == "include"
                                   else {"disposition": fields["disposition"]})
             if scenario == "quick":
@@ -194,30 +229,58 @@ def check(scenario, watcher, node, store):
                 assert frames == [(-86400, 7, disposition)]
                 _, past = read_cli(node, v2_options(store), start="2026-11-14", end="2026-11-15")
                 assert past["code"] == "INCOMPLETE"
-            exit_code, result = read_cli(node, v2_options(store))
-            if scenario in {"unknown", "gap", "long-unknown", "capacity", "failure", "partial"}:
+            if scenario == "io-pressure":
+                assert 7 * 1024 * 1024 < snapshot_path.stat().st_size <= 8 * 1024 * 1024
+                assert b"Legacy sender finished during blocked private write" in output and [at for at, _ in received] == [-1, 7]
+                assert frames == [(-1, 1, "include"), (1, 4, "include"), (4, 4.25, "exclude"), (4.25, 7, "include")]
+            exit_code, result = read_cli(node, v2_options(store), end=("2026-11-16T00:00:01" if scenario == "io-pressure"
+                                                                      else "2026-11-16T00:00:07"))
+            if scenario in {"unknown", "gap", "long-unknown", "capacity", "failure", "failure-expiry", "partial"}:
                 assert exit_code == 1 and result["status"] == "error"
-                assert result["code"] == ("INCOMPLETE" if scenario in {"capacity", "failure", "partial"} else "INVALID_DATA")
+                assert result["code"] == ("INCOMPLETE" if scenario in {"capacity", "failure", "failure-expiry", "partial"} else "INVALID_DATA")
                 assert not {"totalNs", "apps", "appBreakdown"} & result.keys()
-            elif scenario in {"anonymous", "long-anonymous"}:
+            elif scenario in {"anonymous", "mode-unavailable", "long-anonymous"}:
                 assert exit_code == 0 and result == {"format": FORMAT, "status": "ok", "totalNs": 7_000_000_000,
                                                       "appBreakdown": "unavailable"}
-            elif scenario == "long-exclude":
-                assert exit_code == 0 and result == {"format": FORMAT, "status": "all-excluded", "totalNs": 0,
+            elif scenario in {"empty", "long-exclude"}:
+                expected_status = "empty" if scenario == "empty" else "all-excluded"
+                assert exit_code == 0 and result == {"format": FORMAT, "status": expected_status, "totalNs": 0,
                     "apps": [], "appBreakdown": "available", "hasAppOverlap": False}
             else:
-                total = 3_750_000_000 if scenario == "quick" else 4_000_000_000
+                total = {"quick": 3_750_000_000, "io-pressure": 1_000_000_000}.get(scenario, 4_000_000_000)
                 assert exit_code == 0 and result == {"format": FORMAT, "status": "ok", "totalNs": total,
                     "apps": [{"app": "Fixture Editor", "durationNs": total}], "appBreakdown": "available", "hasAppOverlap": False}
             if scenario == "on-read":
                 assert snapshot["throughMs"] == EPOCH_MS + 4000
                 assert json.loads(snapshot_path.read_bytes())["throughMs"] == EPOCH_MS + 7000
-            if scenario in {"failure", "capacity"}:
+                assert read_cli(node, v2_options(store), end="2026-11-16T00:00:08") == (0, {
+                    "format": FORMAT, "status": "ok", "totalNs": 5_000_000_000, "appBreakdown": "unavailable"})
+                before = snapshot_path.stat().st_ino
+                assert read_cli(node, v2_options(store)) == (exit_code, result)
+                assert snapshot_path.stat().st_ino == before and [at for at, _ in received] == [-1, 7]
+                print("Socket refresh classifies without reading a tab or writing legacy heartbeats; repeat reuses saved bytes")
+            if scenario in {"failure", "failure-expiry", "capacity"}:
                 assert b"stopped accepting observations" in output
                 old_exit, old = read_cli(node, v2_options(store), end="2026-11-16T00:00:01")
                 assert old_exit == 1 and old["code"] == "INCOMPLETE" and "totalNs" not in old
-            print(json.dumps({"scenario": scenario, "legacyTotalNs": baseline["totalNs"], "privateIntervals": frames,
+            if scenario == "existing":
+                check_start_refused(watcher, base, store, received, "already owns the private store")
+                for target, rights in ((store, "list,search"), (snapshot_path, "read"), (store / "s", "read")):
+                    with grant_fixture_acl(target, rights):
+                        status, bad = read_cli(node, v2_options(store))
+                        assert status == 1 and "totalNs" not in bad
+                assert read_cli(node, v2_options(store)) == (exit_code, result)
+                print("Active ACL grants refused on directory, snapshot and endpoint; duplicate wrote no heartbeat")
+            print(json.dumps({"scenario": scenario, "legacyTotalNs": baseline.get("totalNs"), "privateIntervals": frames,
                               "cliExit": exit_code, "cli": result}, sort_keys=True))
+        if scenario == "existing":
+            with grant_fixture_acl(store, "list,search"):
+                check_start_refused(watcher, base, store, received, "could not start safely")
+            with grant_fixture_acl(snapshot_path, "read"):
+                check_start_refused(watcher, base, store, received, "could not start safely")
+            with grant_fixture_acl(store.parent, "list,search,directory_inherit"):
+                check_start_refused(watcher, base, store.parent / "h", received, "could not start safely")
+            print("Startup and recovery refused explicit and inherited ACLs without legacy writes")
         if scenario == "exclude":
             exit_code, stopped = read_cli(node, v2_options(store))
             assert "totalNs" not in stopped and (stopped["status"] == "missing-source" or exit_code == 1)
@@ -225,8 +288,9 @@ def check(scenario, watcher, node, store):
 
 if __name__ == "__main__":
     watcher, node = map(os.path.abspath, sys.argv[1:3])
-    cases = sys.argv[4:] or ("exclude", "anonymous", "unknown", "quick", "gap", "long-exclude", "long-anonymous", "long-unknown",
-                            "capacity", "failure", "partial", "on-read", "existing", *BAD_METADATA)
+    cases = sys.argv[4:] or ("exclude", "anonymous", "mode-unavailable", "unknown", "empty", "quick", "gap", "long-exclude",
+                            "long-anonymous", "long-unknown", "capacity", "failure", "failure-expiry", "io-pressure", "partial",
+                            "on-read", "existing", *BAD_METADATA)
     for case in cases:
         with TemporaryDirectory(prefix="i-", dir=sys.argv[3]) as scratch:
             os.environ.update(HOME=scratch, AW_PROFILE="screen-activity-fixture", AWAXI_REFUSE_5600="1",

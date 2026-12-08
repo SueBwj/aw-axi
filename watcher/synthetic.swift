@@ -41,7 +41,7 @@ struct SyntheticWatcher {
     excludeAppPatterns.removeAll()
 
     // PERS-43: qualification precedes sensitive context; confirmed private Chromium never requests its tab.
-    let shouldNotRead: () -> NetworkMessage? = { preconditionFailure("Read window context for an ineligible identity") }
+    let shouldNotRead: () -> PolicyIdentityContext? = { preconditionFailure("Read window context for an ineligible identity") }
     for alias in ["  LogInWiNdOw\t", "LOGINWINDOW.App", " COM.Apple.LoginWindow "] {
       precondition(screenActivityData(screenActivityIdentity(name: alias, bundleID: nil), shouldNotRead) == ClassifiedWindow(.exclude))
     }
@@ -54,10 +54,10 @@ struct SyntheticWatcher {
     let permitted = screenActivityIdentity(name: "Fixture Editor", bundleID: "com.example.editor")
     let normal = FixtureKnownWindow(mode: "normal")
     let original = NetworkMessage(app: "Fixture Editor", title: "FIXTURE_PRIVATE_AX_TITLE")
-    let raw = chromiumWindowData(normal, original)
-    let editor = screenActivityData(permitted) { raw }
+    let raw = chromiumWindowData(normal, original, visibility: chromiumVisibility(normal))
+    let editor = screenActivityData(permitted) { PolicyIdentityContext(app: raw.app, chromium: .normal) }
     precondition(normal.tabReads == 1 && raw.title == "FIXTURE_PRIVATE_TITLE")
-    let fallback = chromiumWindowData(nil, original)
+    let fallback = chromiumWindowData(nil, original, visibility: chromiumVisibility(nil))
     precondition(fallback == NetworkMessage(app: "Fixture Editor", title: ""))
     let legacyEditor = applyTitlePrivacy(raw)
     precondition(legacyEditor == NetworkMessage(app: "Fixture Editor", title: "excluded"))
@@ -68,18 +68,32 @@ struct SyntheticWatcher {
     precondition(applyTitlePrivacy(ordinary) == NetworkMessage(app: ordinary.app, title: "excluded"))
     excludeTitle = false
     let privateWindow = FixtureKnownWindow(mode: "incognito")
-    let context = NetworkMessage(app: "Fixture Browser", title: "FIXTURE_PRIVATE_INCOGNITO")
+    let context = NetworkMessage(app: "Fixture Editor", title: "FIXTURE_PRIVATE_INCOGNITO")
     let identity = screenActivityIdentity(name: context.app, bundleID: "com.example.browser")
-    let privateLegacy = chromiumWindowData(privateWindow, context)
-    let anonymous = screenActivityData(identity) { privateLegacy }
+    let privateMode = chromiumVisibility(privateWindow)
+    let privateLegacy = chromiumWindowData(privateWindow, context, visibility: privateMode)
+    let anonymous = screenActivityData(identity) { PolicyIdentityContext(app: context.app, chromium: privateMode) }
     precondition(anonymous == ClassifiedWindow(.includeAnonymous) && privateWindow.tabReads == 0)
+    precondition(privateLegacy == NetworkMessage(app: "", title: ""))
     let unidentifiedWindow = FixtureWindow()
-    let hidden = screenActivityData(identity) { chromiumWindowData(unidentifiedWindow, context) }
+    let unidentifiedMode = chromiumVisibility(unidentifiedWindow)
+    let unidentifiedLegacy = chromiumWindowData(unidentifiedWindow, context, visibility: unidentifiedMode)
+    let hidden = screenActivityData(identity) { PolicyIdentityContext(app: context.app, chromium: unidentifiedMode) }
     precondition(hidden == ClassifiedWindow(.includeAnonymous) && unidentifiedWindow.tabReads == 0)
+    precondition(unidentifiedLegacy == NetworkMessage(app: "Fixture Editor", title: ""))
     let unknown = screenActivityData(.unknown, shouldNotRead)
-    let dispositions = ["exclude": excluded, "anonymous": anonymous, "unknown": unknown]
+    let dispositions = ["exclude": excluded, "anonymous": anonymous, "mode-unavailable": hidden, "unknown": unknown]
     let continuous = scenario.hasPrefix("long-")
-    let store = try ScreenActivityStore(directory: directory, host: clientHostname, maxObservationGap: continuous ? 7 * 3600 : 20)
+    let largeWriteStarted = DispatchSemaphore(value: 0)
+    let releaseLargeWrite = DispatchSemaphore(value: 0)
+    var pausedLargeWrite = false
+    let store = openScreenActivityStore(directory, host: clientHostname, maxObservationGap: continuous ? 7 * 3600 : 20) { size in
+      if scenario == "io-pressure", size > 7 * 1024 * 1024 && !pausedLargeWrite {
+        pausedLargeWrite = true
+        largeWriteStarted.signal()
+        precondition(releaseLargeWrite.wait(timeout: .now() + 8) == .success)
+      }
+    }
     let midnight = formatter.date(from: "2026-11-15T16:00:00.000Z")!
     func dated(_ seconds: Double) -> Date { midnight.addingTimeInterval(seconds) }
     func sample(_ seconds: Double, _ value: ClassifiedWindow) { store.observe(value, at: dated(seconds)) }
@@ -87,7 +101,7 @@ struct SyntheticWatcher {
       let value = dispositions[String(scenario.dropFirst(5))]!
       for hours in stride(from: -59, through: -5, by: 6) { sample(Double(hours * 3600), value) }
       sample(7, value)
-    } else {
+    } else if scenario != "empty" {
       sample(-1, editor)
       switch scenario {
       case "quick":
@@ -104,10 +118,15 @@ struct SyntheticWatcher {
       case "capacity":
         sample(1, ClassifiedWindow(.include, app: String(repeating: "X", count: 9 * 1024 * 1024)))
         sample(4, editor)
-      case "failure":
+      case "failure", "failure-expiry":
         sample(1, editor)
+        await store.waitForWrites()
         precondition(FileManager.default.createFile(atPath: directory + "/next", contents: Data(), attributes: [.posixPermissions: 0o600]))
         sample(4, editor)
+        if scenario == "failure-expiry" { sample(48 * 3600, unknown) }
+      case "io-pressure":
+        sample(1, ClassifiedWindow(.include, app: String(repeating: "X", count: 7 * 1024 * 1024 + 32)))
+        sample(4, excluded)
       case "partial":
         sample(1, editor)
       case "on-read":
@@ -118,15 +137,39 @@ struct SyntheticWatcher {
       }
     }
 
-    sendHeartbeat(Heartbeat(timestamp: dated(-1), data: legacyEditor))
+    if scenario == "io-pressure" {
+      let waiting = await withCheckedContinuation { continuation in
+        DispatchQueue.global().async { continuation.resume(returning: largeWriteStarted.wait(timeout: .now() + 8) == .success) }
+      }
+      precondition(waiting)
+      sample(4.25, editor)
+      sample(7, editor)
+    }
+    let old = scenario == "mode-unavailable" ? unidentifiedLegacy : legacyEditor
+    sendHeartbeat(Heartbeat(timestamp: dated(-1), data: old))
     if scenario == "quick" { try await fixtureRequest("seen") }
-    sendHeartbeat(Heartbeat(timestamp: dated(7), data: legacyEditor))
-    if scenario == "anonymous" { sendHeartbeat(Heartbeat(timestamp: dated(8), data: privateLegacy)) }
+    if scenario == "anonymous" {
+      sendHeartbeat(Heartbeat(timestamp: dated(4), data: privateLegacy))
+      sendHeartbeat(Heartbeat(timestamp: dated(7), data: privateLegacy))
+    } else {
+      sendHeartbeat(Heartbeat(timestamp: dated(7), data: old))
+    }
     if scenario == "quick" { try await fixtureRequest("release") }
     await heartbeatSender.waitUntilIdle()
+    if scenario == "io-pressure" { releaseLargeWrite.signal(); print("Legacy sender finished during blocked private write") }
+    await store.waitForWrites()
 
+    var readCount = 0
     try store.serve(refresh: {
-      if scenario == "on-read" { sample(7, excluded) }
+      if scenario == "on-read" {
+        readCount += 1
+        let input = ScreenActivityInput(name: context.app, bundleID: "com.example.browser") { app in
+          precondition(app == context.app)
+          return chromiumVisibility(unidentifiedWindow)
+        }
+        collectScreenActivity(store, at: dated(readCount == 1 ? 7 : 8), input: input)
+        precondition(unidentifiedWindow.tabReads == 0)
+      }
     }, ready: { print("READY"); fflush(stdout) })
     await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
       FileHandle.standardInput.readabilityHandler = { input in

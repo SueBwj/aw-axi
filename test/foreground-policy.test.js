@@ -80,12 +80,12 @@ test("foreground policy clips and unions kept intervals", async t => {
   const outside = interval(7000, 8000, "unknown");
   state.snapshot.fromMs = midnight - 500;
   state.snapshot.throughMs = midnight + 8000;
-  state.snapshot.intervals = [outside, helper, interval(2000, 7000, "exclude"), browser, helper];
+  state.snapshot.intervals = [outside, helper, interval(2250, 7000, "exclude"), browser, helper];
   assert.deepEqual(await read(directory), { exit: 0, json: { format, status: "ok", totalNs: 2_250_000_000,
     appBreakdown: "available", hasAppOverlap: true,
     apps: [{ app: "loginwindow-helper", durationNs: 1_500_000_000 }, { app: "Browser", durationNs: 1_250_000_000 }] } });
   const anonymous = interval(1500, 7500, "include-anonymous");
-  state.snapshot.intervals.push(anonymous, anonymous);
+  state.snapshot.intervals = [outside, helper, browser, anonymous, anonymous];
   assert.deepEqual(await read(directory), { exit: 0, json: { format, status: "ok", totalNs: 7_000_000_000,
     appBreakdown: "unavailable" } });
 });
@@ -93,8 +93,11 @@ test("foreground policy clips and unions kept intervals", async t => {
 // PERS-43: absence and a positively classified exclusion are distinct from a stopped or missing source.
 test("foreground policy reports empty, all-excluded, and missing-source separately", async t => {
   const { directory, state, server } = await setup(t);
+  const fullSnapshot = state.snapshot;
+  state.snapshot = { format: fullSnapshot.format, host, status: "empty" };
   assert.deepEqual(await read(directory), { exit: 0, json: { format, status: "empty", totalNs: 0, ...details } });
-  state.snapshot.intervals = [interval(0, 7000, "exclude")];
+  state.snapshot = fullSnapshot;
+  state.snapshot.intervals = [interval(0, 7000, "exclude"), interval(0, 7000, "exclude")];
   assert.deepEqual(await read(directory), { exit: 0, json: { format, status: "all-excluded", totalNs: 0, ...details } });
   await new Promise(resolve => server.close(resolve));
   assert.deepEqual(await read(directory), { exit: 0, json: { format, status: "missing-source" } });
@@ -117,8 +120,16 @@ test("foreground policy withholds the total for invalid data and holes", async t
     state.snapshot.intervals = [editor, bad];
     await expectError(directory, "INVALID_DATA");
   }
+  state.snapshot.intervals = [editor, interval(3000, 7000, "exclude")];
+  await expectError(directory, "INVALID_DATA");
+  state.snapshot.intervals = [editor, interval(3000, 7000, "include-anonymous"), interval(6000, 7000, "exclude")];
+  await expectError(directory, "INVALID_DATA");
   state.snapshot.intervals = [editor];
   await expectError(directory, "INCOMPLETE");
+  state.snapshot.intervals = [];
+  await expectError(directory, "INCOMPLETE");
+  state.snapshot = { ...state.snapshot, status: "empty" };
+  await expectError(directory, "INVALID_DATA");
   state.snapshot = { status: "unavailable" };
   await expectError(directory, "INCOMPLETE");
 });

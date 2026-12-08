@@ -32,7 +32,9 @@ export async function readScreenActivitySource(directory, host, signal) {
   if (value?.status === "unavailable") {
     throw new AxiError("The screen activity producer could not save its observations", "INCOMPLETE");
   }
-  if (value?.format !== STORE_FORMAT || value.host !== host || !Array.isArray(value.intervals) ||
+  if (value?.format !== STORE_FORMAT || value.host !== host) throw invalidSource();
+  if (value.status === "empty" && Object.keys(value).length === 3) return value;
+  if (Object.hasOwn(value, "status") || Object.keys(value).length !== 5 || !Array.isArray(value.intervals) ||
       !Number.isSafeInteger(value.fromMs) || !Number.isSafeInteger(value.throughMs) || value.fromMs > value.throughMs) {
     throw invalidSource();
   }
