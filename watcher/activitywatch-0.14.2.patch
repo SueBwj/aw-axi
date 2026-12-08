@@ -1,0 +1,499 @@
+--- a/aw_watcher_window/macos.swift
++++ b/aw_watcher_window/macos.swift
+@@ -63,0 +64,9 @@
++typealias ScreenActivityDisposition = ClassifiedWindow.Disposition
++
++var screenActivityPolicy = false
++var screenActivityStorePath: String?
++var screenActivityStore: ScreenActivityStore?
++let pollInterval: TimeInterval = 10
++let loginwindowIdentifiers: Set<String> = ["loginwindow", "loginwindow.app", "com.apple.loginwindow"]
++let exactLoginwindowPattern = #"\A\s*(?:loginwindow(?:\.app)?|com\.apple\.loginwindow)\s*\z"#
++
+@@ -69,0 +79,98 @@
++func normalizedWindowIdentity(_ value: String?) -> String? {
++  guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
++        !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
++  return trimmed.lowercased()
++}
++
++func screenActivityIdentity(name: String?, bundleID: String?) -> ScreenActivityDisposition {
++  let bundle = normalizedWindowIdentity(bundleID)
++  let label = normalizedWindowIdentity(name)
++  if let bundle = bundle, loginwindowIdentifiers.contains(bundle) { return .exclude }
++  if let label = label, loginwindowIdentifiers.contains(label) {
++    // The system bundle ID outranks a localized label; a conflicting label alone cannot qualify an app.
++    if let bundleID = bundleID, !bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .unknown }
++    return .exclude
++  }
++  // A non-alias display name alone cannot rule out a localized system process.
++  guard bundle != nil else { return .unknown }
++  return .include
++}
++
++enum ChromiumVisibility {
++  case normal, privateWindow, unknown
++
++  var hidesIdentity: Bool { self == .privateWindow || self == .unknown }
++}
++
++func chromiumVisibility(_ window: ChromeWindow?) -> ChromiumVisibility {
++  guard let window = window else { return .unknown }
++  switch window.mode {
++  case "normal": return .normal
++  case "incognito": return .privateWindow
++  default: return .unknown
++  }
++}
++
++func chromiumWindowData(_ window: ChromeWindow?, _ message: NetworkMessage, visibility: ChromiumVisibility) -> NetworkMessage {
++  if screenActivityPolicy && visibility.hidesIdentity {
++    // The legacy app-only fallback stays readable; the new classification hides uncertain identity.
++    return NetworkMessage(app: visibility == .privateWindow ? "" : message.app, title: "")
++  }
++  if let tab = window?.activeTab {
++    if visibility == .privateWindow { return NetworkMessage(app: "", title: "") }
++    var data = message
++    data.url = tab.URL
++    if let title = tab.title, !title.isEmpty { data.title = title }
++    return data
++  }
++  let fallback = browserHeartbeatAfterContextFailure(app: message.app)
++  if !screenActivityPolicy { log("Failed to read Chrome context; emitting foreground heartbeat without title or URL") }
++  return NetworkMessage(app: fallback.app, title: fallback.title, url: fallback.url)
++}
++
++struct PolicyIdentityContext {
++  let displayName: String?
++  var chromium: ChromiumVisibility? = nil
++}
++
++func screenActivityData(_ identity: ScreenActivityDisposition, _ context: () -> PolicyIdentityContext?) -> ClassifiedWindow {
++  guard identity == .include else { return ClassifiedWindow(identity) }
++  guard let context = context() else { return ClassifiedWindow(.unknown) }
++  guard context.chromium?.hidesIdentity != true, let displayName = context.displayName,
++        normalizedWindowIdentity(displayName) != nil else { return ClassifiedWindow(.includeAnonymous) }
++  return ClassifiedWindow(.include, app: displayName)
++}
++
++func legacyWindowName(_ displayName: String?, _ bundleID: String?) -> String {
++  displayName ?? bundleID ?? ""
++}
++
++struct ScreenActivityInput {
++  let name: String?
++  let bundleID: String?
++  let chromium: (String) -> ChromiumVisibility?
++}
++
++func collectScreenActivity(_ store: ScreenActivityStore?, at date: Date, input: ScreenActivityInput?) {
++  guard let store = store else { return }
++  guard let input = input else { store.observe(ClassifiedWindow(.unknown), at: date); return }
++  let identity = screenActivityIdentity(name: input.name, bundleID: input.bundleID)
++  let classification = screenActivityData(identity) {
++    let app = legacyWindowName(input.name, input.bundleID)
++    guard !appShouldBeExcluded(app) else { return nil }
++    return PolicyIdentityContext(displayName: input.name, chromium: input.chromium(app))
++  }
++  store.observe(classification, at: date)
++}
++
++func sendWindowHeartbeat(_ raw: NetworkMessage?, at date: Date, store: ScreenActivityStore?,
++                         identity: ScreenActivityDisposition, displayName: String?, chromium: ChromiumVisibility?) {
++  if let data = raw {
++    sendHeartbeat(Heartbeat(timestamp: date, data: researchEnabled ? applyResearchFilter(data) : applyTitlePrivacy(data)))
++  }
++  let classification = screenActivityData(identity) {
++    raw.map { _ in PolicyIdentityContext(displayName: displayName, chromium: chromium) }
++  }
++  store?.observe(classification, at: date)
++}
++
+@@ -76,0 +184 @@
++  case unexpectedBucket
+@@ -104 +212 @@
+-  if (logLevel == "DEBUG") {
++  if !screenActivityPolicy && logLevel == "DEBUG" {
+@@ -220,2 +328,2 @@
+-  } catch let regexError {
+-    error("Invalid regex pattern: \(pattern) — \(regexError.localizedDescription)")
++  } catch _ {
++    error("Invalid window exclusion regular expression")
+@@ -230,0 +339,17 @@
++    if argument == "--screen-activity-policy-v1" && !screenActivityPolicy {
++      screenActivityPolicy = true
++      index = arguments.index(after: index)
++      continue
++    }
++
++    if argument == "--screen-activity-store" && screenActivityStorePath == nil {
++      let pathIndex = arguments.index(after: index)
++      guard pathIndex < arguments.endIndex else {
++        error("Missing private screen activity store path")
++        exit(1)
++      }
++      screenActivityStorePath = arguments[pathIndex]
++      index = arguments.index(after: pathIndex)
++      continue
++    }
++
+@@ -289 +414 @@
+-    error("Unknown argument: \(argument)")
++    error("Unknown or duplicate watcher argument")
+@@ -293,0 +419,10 @@
++func applyTitlePrivacy(_ message: NetworkMessage) -> NetworkMessage {
++  var data = message
++  if excludeTitle || titleShouldBeExcluded(data.title ?? "") {
++    data.title = "excluded"
++    // The URL identifies the page at least as precisely as its title.
++    data.url = nil
++  }
++  return data
++}
++
+@@ -369 +504,2 @@
+-  if !researchEnabled {
++  let app = data.app
++  guard researchEnabled else {
+@@ -373,2 +509,2 @@
+-  if isResearchBrowser(data.app) {
+-    return NetworkMessage(app: data.app, title: classifyResearch(data.title ?? "", url: data.url), url: nil)
++  if isResearchBrowser(app) {
++    return NetworkMessage(app: app, title: classifyResearch(data.title ?? "", url: data.url), url: nil)
+@@ -384 +520 @@
+-  return NetworkMessage(app: classifyApp(data.app), title: nil, url: nil)
++  return NetworkMessage(app: classifyApp(app), title: nil, url: nil)
+@@ -386,0 +523,52 @@
++var didParseArguments = false
++
++func screenActivityConfigurationSupported() -> Bool {
++  guard screenActivityStorePath != nil, let origin = URLComponents(string: baseurl), origin.scheme == "http",
++        let host = origin.host, ["127.0.0.1", "[::1]", "::1"].contains(host),
++        origin.user == nil, origin.password == nil, origin.path.isEmpty,
++        origin.query == nil, origin.fragment == nil,
++        let port = origin.port, (1...65535).contains(port),
++        clientName == "aw-watcher-window", !clientHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
++        bucketName == "aw-watcher-window_\(clientHostname)",
++        bucketName.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\%?#").union(.controlCharacters)) == nil else { return false }
++  // The fixed rule can be represented as an identity-free marker; arbitrary exclusions must not become visible data.
++  return !researchEnabled && excludeAppPatterns.allSatisfy { $0.pattern == exactLoginwindowPattern }
++}
++
++private final class NoWatcherRedirects: NSObject, URLSessionTaskDelegate {
++  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
++                  newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
++    completionHandler(nil)
++  }
++}
++
++private let localWatcherSession: URLSession = {
++  let configuration = URLSessionConfiguration.ephemeral
++  configuration.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
++    "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
++  configuration.timeoutIntervalForRequest = 8
++  return URLSession(configuration: configuration, delegate: NoWatcherRedirects(), delegateQueue: nil)
++}()
++
++private func watcherSession() -> URLSession { screenActivityPolicy ? localWatcherSession : .shared }
++
++private func bucketURL(_ suffix: String = "") -> URL {
++  let pathCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%"))
++  let id = bucketName.addingPercentEncoding(withAllowedCharacters: pathCharacters)!
++  return URL(string: "\(baseurl)/api/0/buckets/\(id)\(suffix)")!
++}
++
++func openScreenActivityStore(_ path: String, host: String, maxObservationGap: TimeInterval = 2 * pollInterval,
++                             beforePersist: ((Int) -> Void)? = nil) -> ScreenActivityStore {
++  do {
++    return try ScreenActivityStore(directory: path, host: host, maxObservationGap: maxObservationGap,
++                                   beforePersist: beforePersist)
++  } catch ScreenActivityStoreError.alreadyRunning {
++    error("Another screen activity watcher already owns the private store")
++    exit(1)
++  } catch _ {
++    error("The private screen activity store could not start safely")
++    exit(1)
++  }
++}
++
+@@ -397 +585 @@
+-    print("Usage: aw-watcher-window <url> <bucket> <hostname> <client> [--exclude-title] [--exclude-titles <pattern> ...] [--exclude-apps <pattern> ...] [--research] [--research-category <pattern> <category> ...] [--research-app-category <app_name> <category> ...]")
++    print("Usage: aw-watcher-window <url> <bucket> <hostname> <client> [--screen-activity-policy-v1 --screen-activity-store <private-path>] [--exclude-title] [--exclude-titles <pattern> ...] [--exclude-apps <pattern> ...] [--research] [--research-category <pattern> <category> ...] [--research-app-category <app_name> <category> ...]")
+@@ -405 +593,8 @@
+-  parseOptionalArguments(arguments.dropFirst(5))
++  if !didParseArguments {
++    parseOptionalArguments(arguments.dropFirst(5))
++    didParseArguments = true
++  }
++  if screenActivityPolicy != (screenActivityStorePath != nil) || (screenActivityPolicy && !screenActivityConfigurationSupported()) {
++    error("Screen activity requires a numeric HTTP loopback origin, the standard window bucket, and compatible privacy flags")
++    exit(1)
++  }
+@@ -411,0 +607,11 @@
++  }
++
++  if screenActivityPolicy, let path = screenActivityStorePath {
++    let store = openScreenActivityStore(path, host: clientHostname)
++    do {
++      try store.serve(refresh: { main.collectPolicySnapshot() })
++      screenActivityStore = store
++    } catch _ {
++      error("The private screen activity endpoint could not start")
++      exit(1)
++    }
+@@ -418,6 +624,7 @@
+-  NSWorkspace.shared.notificationCenter.addObserver(
+-    main,
+-    selector: #selector(main.focusedAppChanged(_:)),
+-    name: NSWorkspace.didActivateApplicationNotification,
+-    object: nil
+-  )
++  let notifications = NSWorkspace.shared.notificationCenter
++  notifications.addObserver(main, selector: #selector(main.focusedAppChanged(_:)),
++    name: NSWorkspace.didActivateApplicationNotification, object: nil)
++  if screenActivityPolicy {
++    notifications.addObserver(main, selector: #selector(main.foregroundWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
++    notifications.addObserver(main, selector: #selector(main.foregroundDidWake), name: NSWorkspace.didWakeNotification, object: nil)
++  }
+@@ -428 +635 @@
+-  main.pollingTimer = Timer.scheduledTimer(timeInterval: 10.0, target: main, selector: #selector(main.pollActiveWindow), userInfo: nil, repeats: true)
++  main.pollingTimer = Timer.scheduledTimer(timeInterval: pollInterval, target: main, selector: #selector(main.pollActiveWindow), userInfo: nil, repeats: true)
+@@ -436 +643 @@
+-  let url = URL(string: "\(baseurl)/api/0/buckets/\(bucketName)")!
++  let url = bucketURL()
+@@ -440,2 +647,2 @@
+-  let (_, response) = try await URLSession.shared.upload(for: urlRequest, from: payload)
+-  let status = (response as! HTTPURLResponse).statusCode
++  let (_, response) = try await watcherSession().upload(for: urlRequest, from: payload)
++  let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+@@ -445,0 +653,10 @@
++  if status == 304 && screenActivityPolicy {
++    let (bytes, metadata) = try await watcherSession().data(from: url)
++    guard (metadata as? HTTPURLResponse)?.statusCode == 200,
++          let fields = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
++          fields["id"] as? String == bucketName, fields["type"] as? String == "currentwindow",
++          fields["hostname"] as? String == clientHostname, fields["client"] as? String == clientName,
++          let data = fields["data"] as? [String: Any], data["$aw.sync.origin"] == nil else {
++      throw HeartbeatError.unexpectedBucket
++    }
++  }
+@@ -488,0 +706,2 @@
++  #if SCREEN_ACTIVITY_FIXTURE
++  private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+@@ -489,0 +709,9 @@
++  func waitUntilIdle() async {
++    await withCheckedContinuation { waiter in
++      lock.lock()
++      defer { lock.unlock() }
++      if draining { idleWaiters.append(waiter) } else { waiter.resume() }
++    }
++  }
++  #endif
++
+@@ -545,0 +774,4 @@
++      #if SCREEN_ACTIVITY_FIXTURE
++      for waiter in idleWaiters { waiter.resume() }
++      idleWaiters.removeAll()
++      #endif
+@@ -573,0 +806,3 @@
++      } catch HeartbeatError.unexpectedBucket {
++        error("Screen activity refused an existing bucket with unexpected metadata")
++        exit(1)
+@@ -579 +814,2 @@
+-        log("Failed to send heartbeat (\(queued) queued), retrying in \(Int(retryDelay))s: \(error.localizedDescription)")
++        let detail = screenActivityPolicy ? "" : ": \(error.localizedDescription)"
++        log("Failed to send heartbeat (\(queued) queued), retrying in \(Int(retryDelay))s\(detail)")
+@@ -625 +861 @@
+-  let url = URL(string: "\(baseurl)/api/0/buckets/\(bucketName)/heartbeat?pulsetime=\(pulsetime)")!
++  let url = bucketURL("/heartbeat?pulsetime=\(pulsetime)")
+@@ -632 +868 @@
+-  let (_, response) = try await URLSession.shared.upload(for: urlRequest, from: payload)
++  let (_, response) = try await watcherSession().upload(for: urlRequest, from: payload)
+@@ -634,2 +870,2 @@
+-  guard (200...299).contains((response as! HTTPURLResponse).statusCode) else {
+-    throw HeartbeatError.error(msg: "Failed to send heartbeat: \(response)")
++  guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
++    throw HeartbeatError.error(msg: "Failed to send heartbeat")
+@@ -638 +874,3 @@
+-  debug("[heartbeat] bucket: \(bucketName), timestamp: \(heartbeat.timestamp), pulsetime: \(round(pulsetime * 10) / 10), app: \(heartbeat.data.app), title: \(heartbeat.data.title ?? ""), url: \(heartbeat.data.url ?? "")")
++  if !screenActivityPolicy {
++    debug("[heartbeat] bucket: \(bucketName), timestamp: \(heartbeat.timestamp), pulsetime: \(round(pulsetime * 10) / 10), app: \(heartbeat.data.app), title: \(heartbeat.data.title ?? ""), url: \(heartbeat.data.url ?? "")")
++  }
+@@ -720 +958 @@
+-    reconcileCurrentForegroundApp(source: "poll")
++    if !sleeping { reconcileCurrentForegroundApp(source: "poll") }
+@@ -722,0 +961,12 @@
++  private var sleeping = false
++
++  @objc func foregroundWillSleep() {
++    sleeping = true
++    screenActivityStore?.observe(ClassifiedWindow(.unknown), at: .now)
++  }
++
++  @objc func foregroundDidWake() {
++    sleeping = false
++    reconcileCurrentForegroundApp(source: "wake")
++  }
++
+@@ -723,0 +974 @@
++    guard !sleeping else { return }
+@@ -735,0 +987 @@
++      if screenActivityPolicy { screenActivityStore?.observe(ClassifiedWindow(.unknown), at: .now) }
+@@ -741,0 +994 @@
++    let observedAt = Date.now
+@@ -750 +1003 @@
+-      debug("Rebuilding AX observer for pid \(pid) from \(source)")
++      debug("Rebuilding AX observer from \(source)")
+@@ -756 +1009 @@
+-    refreshFocusedWindow(for: application)
++    refreshFocusedWindow(for: application, observedAt: observedAt)
+@@ -814 +1067 @@
+-      log("Failed to create AX observer for pid \(pid): \(createResult.rawValue)")
++      log("Failed to create AX observer: \(createResult.rawValue)")
+@@ -826 +1079 @@
+-      log("Failed to observe focused-window changes for pid \(pid): \(addResult.rawValue)")
++      log("Failed to observe focused-window changes: \(addResult.rawValue)")
+@@ -845 +1098 @@
+-  func refreshFocusedWindow(for application: NSRunningApplication) {
++  func refreshFocusedWindow(for application: NSRunningApplication, observedAt: Date = .now) {
+@@ -847 +1100 @@
+-      debug("Ignoring focused-window refresh for stale pid \(application.processIdentifier)")
++      debug("Ignoring focused-window refresh for a stale process")
+@@ -859 +1112 @@
+-    updateFocusedWindow(focusedWindow, for: application)
++    updateFocusedWindow(focusedWindow, for: application, observedAt: observedAt)
+@@ -862 +1115 @@
+-  func updateFocusedWindow(_ window: AXUIElement?, for application: NSRunningApplication) {
++  func updateFocusedWindow(_ window: AXUIElement?, for application: NSRunningApplication, observedAt: Date) {
+@@ -864 +1117 @@
+-      debug("Ignoring focused-window update for stale pid \(application.processIdentifier)")
++      debug("Ignoring focused-window update for a stale process")
+@@ -897 +1150 @@
+-          log("Failed to observe title changes for pid \(application.processIdentifier): \(addResult.rawValue)")
++          log("Failed to observe title changes: \(addResult.rawValue)")
+@@ -906 +1159 @@
+-    emitHeartbeat(application: application, window: window)
++    emitHeartbeat(application: application, window: window, observedAt: observedAt)
+@@ -940,3 +1193,3 @@
+-  func emitHeartbeat(application: NSRunningApplication, window: AXUIElement?) {
+-    guard trackedPID == application.processIdentifier else {
+-      debug("Ignoring heartbeat for stale pid \(application.processIdentifier)")
++  func emitHeartbeat(application: NSRunningApplication, window: AXUIElement?, observedAt: Date = .now) {
++    guard !sleeping, trackedPID == application.processIdentifier else {
++      debug("Ignoring heartbeat for a stale process")
+@@ -946,5 +1199,5 @@
+-    let applicationName = application.localizedName ?? application.bundleIdentifier ?? ""
+-    // App exclusion is a privacy guarantee and must run before reading titles
+-    // or browser context. Match the real app identity, before incognito or
+-    // research filtering can replace it, and break the heartbeat merge chain
+-    // so the excluded interval stays a gap (ActivityWatch/aw-watcher-window#156).
++    let name = application.localizedName
++    let bundle = application.bundleIdentifier
++    let applicationName = legacyWindowName(name, bundle)
++    let identity = application.isTerminated ? .unknown : screenActivityIdentity(name: name, bundleID: bundle)
++    let captureTime = screenActivityPolicy ? observedAt : Date.now
+@@ -952,0 +1206 @@
++      screenActivityStore?.observe(ClassifiedWindow(identity == .exclude ? .exclude : .unknown), at: captureTime)
+@@ -954,0 +1209,5 @@
++    var chromium: ChromiumVisibility?
++    let raw = readWindowData(application, window, applicationName, chromium: &chromium)
++    sendWindowHeartbeat(raw, at: captureTime, store: screenActivityStore, identity: identity,
++                        displayName: name, chromium: chromium)
++  }
+@@ -956,5 +1215,9 @@
+-    // Calculate now before optional browser scripting, which may take time.
+-    let nowTime = Date.now
+-    var windowTitle: AnyObject?
+-    if let window = window {
+-      AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &windowTitle)
++  func collectPolicySnapshot() {
++    let capturedAt = Date.now
++    let input: ScreenActivityInput?
++    if !sleeping, let application = NSWorkspace.shared.frontmostApplication, !application.isTerminated {
++      input = ScreenActivityInput(name: application.localizedName, bundleID: application.bundleIdentifier) { app in
++        self.CHROME_BROWSERS.contains(app) ? chromiumVisibility(self.chromiumFrontWindow(application)) : nil
++      }
++    } else {
++      input = nil
+@@ -961,0 +1225,2 @@
++    collectScreenActivity(screenActivityStore, at: capturedAt, input: input)
++  }
+@@ -963 +1228,6 @@
+-    var data = NetworkMessage(app: applicationName, title: axString(windowTitle) ?? "")
++  func chromiumFrontWindow(_ application: NSRunningApplication) -> ChromeWindow? {
++    guard !application.isTerminated else { return nil }
++    // A bundle-identifier target can relaunch a browser that just quit.
++    let chrome = SBApplication.init(processIdentifier: application.processIdentifier) as ChromeProtocol?
++    return chrome?.windows?().first
++  }
+@@ -965 +1235,5 @@
+-    if CHROME_BROWSERS.contains(applicationName) {
++  func readWindowData(_ application: NSRunningApplication, _ window: AXUIElement?, _ applicationName: String,
++                      chromium: inout ChromiumVisibility?) -> NetworkMessage? {
++    let isChromium = CHROME_BROWSERS.contains(applicationName)
++    var chromiumWindow: ChromeWindow?
++    if isChromium {
+@@ -967,2 +1240,0 @@
+-      // Address the running process by PID and bail if it already quit: a
+-      // bundle-identifier target makes ScriptingBridge relaunch a browser that just quit.
+@@ -970,2 +1242,2 @@
+-        log("Chrome is no longer running, skipping scripting request")
+-        return
++        if !screenActivityPolicy { log("Chrome is no longer running, skipping scripting request") }
++        return nil
+@@ -973,18 +1245,5 @@
+-      if let chromeObject = SBApplication.init(processIdentifier: application.processIdentifier) as? ChromeProtocol,
+-         let windows = chromeObject.windows,
+-         let frontWindow = windows().first,
+-         let activeTab = frontWindow.activeTab {
+-        if frontWindow.mode == "incognito" {
+-          data = NetworkMessage(app: "", title: "")
+-        } else {
+-          data.url = activeTab.URL
+-          if let tabTitle = activeTab.title, tabTitle != "", data.title != tabTitle {
+-            data.title = tabTitle
+-          }
+-        }
+-      } else {
+-        // ScriptingBridge is the only incognito detector. Keep app identity so
+-        // foreground tracking stays coherent, but drop AX title/URL.
+-        let fallback = browserHeartbeatAfterContextFailure(app: applicationName)
+-        log("Failed to read Chrome context; emitting foreground heartbeat without title or URL")
+-        data = NetworkMessage(app: fallback.app, title: fallback.title, url: fallback.url)
++      chromiumWindow = chromiumFrontWindow(application)
++      let visibility = chromiumVisibility(chromiumWindow)
++      chromium = visibility
++      if screenActivityPolicy && visibility.hidesIdentity {
++        return chromiumWindowData(chromiumWindow, NetworkMessage(app: applicationName, title: ""), visibility: visibility)
+@@ -991,0 +1251,10 @@
++    }
++
++    var windowTitle: AnyObject?
++    if let window = window {
++      AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &windowTitle)
++    }
++    var data = NetworkMessage(app: applicationName, title: axString(windowTitle) ?? "")
++
++    if let visibility = chromium {
++      return chromiumWindowData(chromiumWindow, data, visibility: visibility)
+@@ -997,2 +1266,2 @@
+-        log("Safari is no longer running, skipping scripting request")
+-        return
++        if !screenActivityPolicy { log("Safari is no longer running, skipping scripting request") }
++        return nil
+@@ -1039,10 +1308 @@
+-    if researchEnabled {
+-      data = applyResearchFilter(data)
+-    } else if excludeTitle || titleShouldBeExcluded(data.title ?? "") {
+-      data.title = "excluded"
+-      // the URL identifies the page at least as precisely as the title does,
+-      // so an excluded window must not report it either
+-      data.url = nil
+-    }
+-
+-    sendHeartbeat(Heartbeat(timestamp: nowTime, data: data))
++    return data
+@@ -1064,0 +1325 @@
++#if !SCREEN_ACTIVITY_FIXTURE
+@@ -1074,0 +1336 @@
++#endif
