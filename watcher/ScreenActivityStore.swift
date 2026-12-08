@@ -38,7 +38,10 @@ private struct ScreenActivitySnapshot: Codable {
   var intervals: [ClassifiedInterval]
 
   var valid: Bool {
-    guard format == "activitywatch-axi.screen-activity-store.v1", fromMs <= throughMs else { return false }
+    // Recovered endpoints must round-trip through the JavaScript reader as exact integers.
+    let safeMilliseconds: Int64 = 9_007_199_254_740_991
+    guard format == "activitywatch-axi.screen-activity-store.v1", -safeMilliseconds <= fromMs,
+          fromMs <= throughMs, throughMs <= safeMilliseconds else { return false }
     var previous = fromMs
     for span in intervals {
       guard span.startMs == previous, span.endMs > span.startMs, span.endMs <= throughMs, span.window.valid else { return false }
@@ -96,14 +99,19 @@ final class ScreenActivityStore {
     if let fd = try privateFile("state.json") {
       let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
       defer { try? file.close() }
-      guard let bytes = try file.read(upToCount: Self.fileLimit + 1), bytes.count <= Self.fileLimit else {
-        throw ScreenActivityStoreError.unsafePath
+      do {
+        guard let bytes = try file.read(upToCount: Self.fileLimit + 1), bytes.count <= Self.fileLimit else {
+          throw ScreenActivityStoreError.capacity
+        }
+        let disk = try JSONDecoder().decode(ScreenActivitySnapshot.self, from: bytes)
+        guard disk.host == host, disk.valid else { throw ScreenActivityStoreError.invalidState }
+        snapshot = disk
+        persistedFrom = disk.fromMs
+        cursor = (disk.throughMs, ClassifiedWindow(.unknown))
+      } catch {
+        // The file is private and the lock is held. Withhold v2 without rewriting unverifiable bytes or stopping legacy writes.
+        withhold()
       }
-      let disk = try JSONDecoder().decode(ScreenActivitySnapshot.self, from: bytes)
-      guard disk.host == host, disk.valid else { throw ScreenActivityStoreError.invalidState }
-      snapshot = disk
-      persistedFrom = disk.fromMs
-      cursor = (disk.throughMs, ClassifiedWindow(.unknown))
     }
   }
 
@@ -218,19 +226,16 @@ final class ScreenActivityStore {
   private func append(_ window: ClassifiedWindow, at date: Date, retainFrom: Int64) throws {
     let ms = Int64((date.timeIntervalSince1970 * 1000).rounded())
     guard window.valid else { throw ScreenActivityStoreError.invalidState }
+    guard let previous = cursor else { cursor = (ms, window); return }
+    guard previous.at <= ms else { throw ScreenActivityStoreError.invalidState }
+    if previous.at == ms { cursor = (ms, window); return }
     var view = snapshot ?? ScreenActivitySnapshot(format: Self.format, host: host,
-      fromMs: ms, throughMs: ms, intervals: [])
-    if let previous = cursor {
-      guard previous.at <= ms else { throw ScreenActivityStoreError.invalidState }
-      if previous.at == ms && encoded != nil { cursor = (ms, window); return }
-      if previous.at < ms {
-        let classified = ms - previous.at > gapMs ? ClassifiedWindow(.unknown) : previous.window
-        if let last = view.intervals.last, last.endMs == previous.at, classified == last.window {
-          view.intervals[view.intervals.count - 1].endMs = ms
-        } else {
-          view.intervals.append(ClassifiedInterval(startMs: previous.at, endMs: ms, window: classified))
-        }
-      }
+      fromMs: previous.at, throughMs: previous.at, intervals: [])
+    let classified = ms - previous.at > gapMs ? ClassifiedWindow(.unknown) : previous.window
+    if let last = view.intervals.last, last.endMs == previous.at, classified == last.window {
+      view.intervals[view.intervals.count - 1].endMs = ms
+    } else {
+      view.intervals.append(ClassifiedInterval(startMs: previous.at, endMs: ms, window: classified))
     }
     view.throughMs = ms
     if view.fromMs < retainFrom {
@@ -321,8 +326,8 @@ final class ScreenActivityStore {
         close(fd)
         return encoded ?? Self.unavailable
       }
-      // A new stream has no records. A lost file or an observation with no duration does not prove empty time.
-      guard snapshot == nil else { return Self.unavailable }
+      // A known first boundary has no duration. Do not call an unknown observation or lost file empty.
+      guard snapshot == nil, cursor?.window.disposition != .unknown else { return Self.unavailable }
       return try JSONSerialization.data(withJSONObject: ["format": Self.format, "host": host, "status": "empty"])
     } catch { return Self.unavailable }
   }

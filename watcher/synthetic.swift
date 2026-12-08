@@ -55,10 +55,12 @@ struct SyntheticWatcher {
     let normal = FixtureKnownWindow(mode: "normal")
     let original = NetworkMessage(app: "Fixture Editor", title: "FIXTURE_PRIVATE_AX_TITLE")
     let raw = chromiumWindowData(normal, original, visibility: chromiumVisibility(normal))
-    let editor = screenActivityData(permitted) { PolicyIdentityContext(app: raw.app, chromium: .normal) }
+    let editor = screenActivityData(permitted) { PolicyIdentityContext(displayName: raw.app, chromium: .normal) }
     precondition(normal.tabReads == 1 && raw.title == "FIXTURE_PRIVATE_TITLE")
-    let fallback = chromiumWindowData(nil, original, visibility: chromiumVisibility(nil))
-    precondition(fallback == NetworkMessage(app: "Fixture Editor", title: ""))
+    let missingMode = chromiumVisibility(nil)
+    let unavailableBrowser = NetworkMessage(app: "Fixture Browser", title: "FIXTURE_PRIVATE_AX_TITLE")
+    let fallback = chromiumWindowData(nil, unavailableBrowser, visibility: missingMode)
+    precondition(fallback == NetworkMessage(app: unavailableBrowser.app, title: ""))
     let legacyEditor = applyTitlePrivacy(raw)
     precondition(legacyEditor == NetworkMessage(app: "Fixture Editor", title: "excluded"))
     let ordinary = NetworkMessage(app: "loginwindow-helper", title: "loginwindow", url: "https://example.test/public")
@@ -72,16 +74,20 @@ struct SyntheticWatcher {
     let identity = screenActivityIdentity(name: context.app, bundleID: "com.example.browser")
     let privateMode = chromiumVisibility(privateWindow)
     let privateLegacy = chromiumWindowData(privateWindow, context, visibility: privateMode)
-    let anonymous = screenActivityData(identity) { PolicyIdentityContext(app: context.app, chromium: privateMode) }
+    let anonymous = screenActivityData(identity) { PolicyIdentityContext(displayName: context.app, chromium: privateMode) }
     precondition(anonymous == ClassifiedWindow(.includeAnonymous) && privateWindow.tabReads == 0)
     precondition(privateLegacy == NetworkMessage(app: "", title: ""))
     let unidentifiedWindow = FixtureWindow()
     let unidentifiedMode = chromiumVisibility(unidentifiedWindow)
     let unidentifiedLegacy = chromiumWindowData(unidentifiedWindow, context, visibility: unidentifiedMode)
-    let hidden = screenActivityData(identity) { PolicyIdentityContext(app: context.app, chromium: unidentifiedMode) }
+    let hidden = screenActivityData(identity) { PolicyIdentityContext(displayName: context.app, chromium: unidentifiedMode) }
     precondition(hidden == ClassifiedWindow(.includeAnonymous) && unidentifiedWindow.tabReads == 0)
     precondition(unidentifiedLegacy == NetworkMessage(app: "Fixture Editor", title: ""))
     let unknown = screenActivityData(.unknown, shouldNotRead)
+    let unnamedBundle = "com.example.automation"
+    let unnamedLegacy = NetworkMessage(app: legacyWindowName(nil, unnamedBundle), title: "")
+    let unnamedIdentity = screenActivityIdentity(name: nil, bundleID: unnamedBundle)
+    let emptyOnStart = scenario == "empty" || scenario == "first-unknown"
     let dispositions = ["exclude": excluded, "anonymous": anonymous, "mode-unavailable": hidden, "unknown": unknown]
     let continuous = scenario.hasPrefix("long-")
     let largeWriteStarted = DispatchSemaphore(value: 0)
@@ -101,7 +107,7 @@ struct SyntheticWatcher {
       let value = dispositions[String(scenario.dropFirst(5))]!
       for hours in stride(from: -59, through: -5, by: 6) { sample(Double(hours * 3600), value) }
       sample(7, value)
-    } else if scenario != "empty" {
+    } else if !emptyOnStart {
       sample(-1, editor)
       switch scenario {
       case "quick":
@@ -131,6 +137,8 @@ struct SyntheticWatcher {
         sample(1, editor)
       case "on-read":
         sample(4, excluded)
+      case "no-chromium-window", "no-display-name":
+        break
       default:
         sample(4, dispositions[scenario] ?? excluded)
         sample(7, excluded)
@@ -148,10 +156,20 @@ struct SyntheticWatcher {
     let old = scenario == "mode-unavailable" ? unidentifiedLegacy : legacyEditor
     sendHeartbeat(Heartbeat(timestamp: dated(-1), data: old))
     if scenario == "quick" { try await fixtureRequest("seen") }
-    if scenario == "anonymous" {
+    switch scenario {
+    case "anonymous":
       sendHeartbeat(Heartbeat(timestamp: dated(4), data: privateLegacy))
       sendHeartbeat(Heartbeat(timestamp: dated(7), data: privateLegacy))
-    } else {
+    case "no-chromium-window":
+      let browser = screenActivityIdentity(name: unavailableBrowser.app, bundleID: "com.example.browser")
+      sendWindowHeartbeat(fallback, at: dated(4), store: store, identity: browser,
+                          displayName: unavailableBrowser.app, chromium: missingMode)
+      sendHeartbeat(Heartbeat(timestamp: dated(7), data: fallback))
+    case "no-display-name":
+      sendWindowHeartbeat(unnamedLegacy, at: dated(4), store: store, identity: unnamedIdentity,
+                          displayName: nil, chromium: nil)
+      sendHeartbeat(Heartbeat(timestamp: dated(7), data: unnamedLegacy))
+    default:
       sendHeartbeat(Heartbeat(timestamp: dated(7), data: old))
     }
     if scenario == "quick" { try await fixtureRequest("release") }
@@ -161,14 +179,27 @@ struct SyntheticWatcher {
 
     var readCount = 0
     try store.serve(refresh: {
-      if scenario == "on-read" {
-        readCount += 1
-        let input = ScreenActivityInput(name: context.app, bundleID: "com.example.browser") { app in
-          precondition(app == context.app)
-          return chromiumVisibility(unidentifiedWindow)
+      readCount += 1
+      switch scenario {
+      case "on-read", "no-chromium-window":
+        let expectedName = scenario == "on-read" ? context.app : unavailableBrowser.app
+        let input = ScreenActivityInput(name: expectedName, bundleID: "com.example.browser") { app in
+          precondition(app == expectedName)
+          return chromiumVisibility(scenario == "on-read" ? unidentifiedWindow : nil)
         }
         collectScreenActivity(store, at: dated(readCount == 1 ? 7 : 8), input: input)
         precondition(unidentifiedWindow.tabReads == 0)
+      case "no-display-name":
+        let input = ScreenActivityInput(name: nil, bundleID: unnamedBundle) { _ in nil }
+        collectScreenActivity(store, at: dated(readCount == 1 ? 7 : 8), input: input)
+      case "empty", "first-unknown":
+        let input = ScreenActivityInput(name: context.app, bundleID: "com.example.editor") { _ in nil }
+        let beginsAtMidnight = scenario == "first-unknown"
+        let first = beginsAtMidnight ? 0.0 : 4.0
+        collectScreenActivity(store, at: dated(readCount == 1 ? first : first + 1),
+                              input: beginsAtMidnight && readCount == 1 ? nil : input)
+      default:
+        break
       }
     }, ready: { print("READY"); fflush(stdout) })
     await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in

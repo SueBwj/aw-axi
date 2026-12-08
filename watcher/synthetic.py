@@ -24,6 +24,16 @@ BAD_METADATA = {"foreign-host": {"hostname": "foreign-mac"}, "wrong-type": {"typ
                 "wrong-client": {"client": "different-watcher"}, "synced": {"data": {"$aw.sync.origin": None}}}
 
 
+LEGACY_FALLBACK = {"no-chromium-window": "Fixture Browser", "no-display-name": "com.example.automation"}
+RECOVERY_INPUT = {
+    "recovery-bad-json": b'{"format":',
+    "recovery-invalid-state": json.dumps({"format": "activitywatch-axi.screen-activity-store.v1", "host": "fixture-mac",
+                                           "fromMs": EPOCH_MS, "throughMs": EPOCH_MS + 1000, "intervals": []}).encode(),
+    "recovery-out-of-range": json.dumps({"format": "activitywatch-axi.screen-activity-store.v1", "host": "fixture-mac",
+                                           "fromMs": -(2**63), "throughMs": -(2**63), "intervals": []}).encode(),
+}
+
+
 @contextmanager
 def service(scenario):
     from aw_datastore import get_storage_methods
@@ -178,6 +188,14 @@ def grant_fixture_acl(path, privileges):
 
 
 def check(scenario, watcher, node, store):
+    snapshot_path = store / "state.json"
+    recovery = RECOVERY_INPUT.get(scenario)
+    fallback = LEGACY_FALLBACK.get(scenario)
+    if recovery is not None:
+        store.mkdir(mode=0o700)
+        fd = os.open(snapshot_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as state:
+            state.write(recovery)
     with service(scenario) as (base, received):
         # The packaged release stamps a product label; the fixed archive supplies the API implementation.
         info = local_json(f"{base}/api/0/info")
@@ -190,21 +208,31 @@ def check(scenario, watcher, node, store):
             assert set(local_json(f"{base}/api/0/buckets/")) == {BUCKET}
             for _, event in received:
                 assert event in ({"app": "Fixture Editor", "title": "excluded"}, {"app": "Fixture Editor", "title": ""},
-                                 {"app": "", "title": ""})
+                                 {"app": "", "title": ""}, {"app": fallback, "title": ""})
             baseline_exit, baseline = read_cli(node, ("--base-url", base, "--exclude-app", "Unrelated legacy filter"))
             if scenario == "anonymous":
                 assert baseline_exit == 1 and baseline["code"] == "INVALID_DATA" and "totalNs" not in baseline
                 old_events = local_json(f"{base}/api/0/buckets/{BUCKET}/events")
                 assert any(event["duration"] == 3 and event["data"] == {"app": "", "title": ""} for event in old_events)
             else:
+                editor_end = 7 if fallback is None else 3.999  # The old sender closes a changed payload 1 ms before the switch.
+                apps = [{"app": "Fixture Editor", "durationNs": round(editor_end * 1_000_000_000)}]
+                if fallback is not None:
+                    apps.append({"app": fallback, "durationNs": 3_000_000_000})
+                    old_editor = {"app": "Fixture Editor", "title": "excluded"}
+                    old_fallback = {"app": fallback, "title": ""}
+                    assert received == [(-1, old_editor), (editor_end, old_editor), (4, old_fallback), (7, old_fallback)], received
                 assert baseline_exit == 0 and baseline == {"format": "activitywatch-axi.foreground.v1", "status": "ok",
-                    "totalNs": 7_000_000_000, "apps": [{"app": "Fixture Editor", "durationNs": 7_000_000_000}], "hasAppOverlap": False}
+                    "totalNs": sum(app["durationNs"] for app in apps), "apps": apps, "hasAppOverlap": False}, baseline
             if scenario in {"exclude", "anonymous", "mode-unavailable"}:
                 check_legacy_readers(node, base, store.parent / "rules.json", confirmed_private=scenario == "anonymous")
-            snapshot_path = store / "state.json"
             assert stat.S_IMODE(store.stat().st_mode) == 0o700
-            if scenario in {"failure-expiry", "empty"}:
+            if scenario in {"failure-expiry", "empty", "first-unknown"}:
                 assert not snapshot_path.exists()
+                snapshot = {"intervals": []}
+            elif recovery is not None:
+                assert snapshot_path.read_bytes() == recovery
+                assert [at for at, _ in received] == [-1, 7]
                 snapshot = {"intervals": []}
             else:
                 assert stat.S_IMODE(snapshot_path.stat().st_mode) == 0o600
@@ -235,13 +263,13 @@ def check(scenario, watcher, node, store):
                 assert frames == [(-1, 1, "include"), (1, 4, "include"), (4, 4.25, "exclude"), (4.25, 7, "include")]
             exit_code, result = read_cli(node, v2_options(store), end=("2026-11-16T00:00:01" if scenario == "io-pressure"
                                                                       else "2026-11-16T00:00:07"))
-            if scenario in {"unknown", "gap", "long-unknown", "capacity", "failure", "failure-expiry", "partial"}:
+            if scenario in {"unknown", "gap", "long-unknown", "capacity", "failure", "failure-expiry", "partial", "first-unknown"} or recovery is not None:
                 assert exit_code == 1 and result["status"] == "error"
-                assert result["code"] == ("INCOMPLETE" if scenario in {"capacity", "failure", "failure-expiry", "partial"} else "INVALID_DATA")
+                assert result["code"] == ("INVALID_DATA" if scenario in {"unknown", "gap", "long-unknown"} else "INCOMPLETE")
                 assert not {"totalNs", "apps", "appBreakdown"} & result.keys()
-            elif scenario in {"anonymous", "mode-unavailable", "long-anonymous"}:
+            elif scenario in {"anonymous", "mode-unavailable", "long-anonymous"} or fallback is not None:
                 assert exit_code == 0 and result == {"format": FORMAT, "status": "ok", "totalNs": 7_000_000_000,
-                                                      "appBreakdown": "unavailable"}
+                                                      "appBreakdown": "unavailable"}, result
             elif scenario in {"empty", "long-exclude"}:
                 expected_status = "empty" if scenario == "empty" else "all-excluded"
                 assert exit_code == 0 and result == {"format": FORMAT, "status": expected_status, "totalNs": 0,
@@ -250,6 +278,31 @@ def check(scenario, watcher, node, store):
                 total = {"quick": 3_750_000_000, "io-pressure": 1_000_000_000}.get(scenario, 4_000_000_000)
                 assert exit_code == 0 and result == {"format": FORMAT, "status": "ok", "totalNs": total,
                     "apps": [{"app": "Fixture Editor", "durationNs": total}], "appBreakdown": "available", "hasAppOverlap": False}
+            if recovery is not None:
+                assert b"stopped accepting observations" in output and snapshot_path.read_bytes() == recovery
+                print("Invalid private snapshot preserved byte-for-byte while the legacy bucket received both heartbeats")
+            if scenario in {"empty", "first-unknown"}:
+                assert not snapshot_path.exists(), "The first refresh must not write a zero-width snapshot"
+                end = "2026-11-16T00:00:01" if scenario == "first-unknown" else "2026-11-16T00:00:07"
+                second_exit, second = read_cli(node, v2_options(store), end=end)
+                assert second_exit == 1 and "totalNs" not in second, second
+                assert second["code"] == ("INVALID_DATA" if scenario == "first-unknown" else "INCOMPLETE"), second
+                after = json.loads(snapshot_path.read_bytes())
+                first_ms = EPOCH_MS if scenario == "first-unknown" else EPOCH_MS + 4000
+                assert (after["fromMs"], after["throughMs"]) == (first_ms, first_ms + 1000)
+                print(f"Production refresh: first read {result['status']}; second read {second['code']}")
+            if fallback is not None:
+                assert read_cli(node, v2_options(store), end="2026-11-16T00:00:08") == (0, {
+                    "format": FORMAT, "status": "ok", "totalNs": 8_000_000_000, "appBreakdown": "unavailable"})
+                after = snapshot_path.read_bytes()
+                assert fallback.encode() not in after
+                assert json.loads(after)["intervals"] == [
+                    {"startMs": EPOCH_MS - 1000, "endMs": EPOCH_MS + 4000,
+                     "window": {"app": "Fixture Editor", "disposition": "include"}},
+                    {"startMs": EPOCH_MS + 4000, "endMs": EPOCH_MS + 8000,
+                     "window": {"disposition": "include-anonymous"}},
+                ]
+                print("Legacy fallback preserved; both classification entry points produced anonymous intervals")
             if scenario == "on-read":
                 assert snapshot["throughMs"] == EPOCH_MS + 4000
                 assert json.loads(snapshot_path.read_bytes())["throughMs"] == EPOCH_MS + 7000
@@ -273,6 +326,8 @@ def check(scenario, watcher, node, store):
                 print("Active ACL grants refused on directory, snapshot and endpoint; duplicate wrote no heartbeat")
             print(json.dumps({"scenario": scenario, "legacyTotalNs": baseline.get("totalNs"), "privateIntervals": frames,
                               "cliExit": exit_code, "cli": result}, sort_keys=True))
+        if recovery is not None:
+            assert snapshot_path.read_bytes() == recovery
         if scenario == "existing":
             with grant_fixture_acl(store, "list,search"):
                 check_start_refused(watcher, base, store, received, "could not start safely")
@@ -288,7 +343,8 @@ def check(scenario, watcher, node, store):
 
 if __name__ == "__main__":
     watcher, node = map(os.path.abspath, sys.argv[1:3])
-    cases = sys.argv[4:] or ("exclude", "anonymous", "mode-unavailable", "unknown", "empty", "quick", "gap", "long-exclude",
+    cases = sys.argv[4:] or ("exclude", "anonymous", "mode-unavailable", *LEGACY_FALLBACK, "unknown", "empty", "first-unknown",
+                            *RECOVERY_INPUT, "quick", "gap", "long-exclude",
                             "long-anonymous", "long-unknown", "capacity", "failure", "failure-expiry", "io-pressure", "partial",
                             "on-read", "existing", *BAD_METADATA)
     for case in cases:
