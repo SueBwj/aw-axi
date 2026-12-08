@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, chown, mkdir, mkdtemp, open, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -959,8 +959,18 @@ function pythonReply(value, space, spaced = false) {
 
 function pythonDecode(input, compact = false) {
   const script = "import json, sys; print(json.dumps(json.load(sys.stdin), separators=(',', ':') if sys.argv[1] == 'true' else None))";
-  return execFileSync("python3", ["-c", script, String(compact)], {
-    input, encoding: "utf8", maxBuffer: 8 * 1024 * 1024,
+  return new Promise((resolve, reject) => {
+    let inputError;
+    // The synchronous subprocess runner has stalled on large stdin writes on macOS.
+    const child = execFile("python3", ["-c", script, String(compact)], {
+      encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 5000, killSignal: "SIGKILL",
+    }, (error, stdout) => {
+      const failure = error ?? inputError;
+      if (failure) reject(failure);
+      else resolve(stdout);
+    });
+    child.stdin.on("error", error => { inputError = error; });
+    child.stdin.end(input);
   });
 }
 
@@ -973,14 +983,15 @@ async function setupNative(t, { python = false, debug = false, pythonNumbers = f
   const state = { settings: {}, mutations: 0, requests: [] };
   const connections = new WeakMap();
   let nextConnection = 1;
-  const server = http.createServer(async (req, res) => {
+  let fixtureError;
+  const handle = async (req, res) => {
     if (!connections.has(req.socket)) connections.set(req.socket, nextConnection++);
     state.requests.push({ method: req.method, path: req.url, connection: connections.get(req.socket) });
     if (req.url === "/") return res.end('<script src="/js/index.15e65e70.js"></script>');
     if (req.url === "/js/index.15e65e70.js") return res.end(bundle);
     if (req.url === "/api/0/info") return res.end(JSON.stringify({ version }));
     if (req.url === (python ? "/api/0/settings" : "/api/0/settings/")) {
-      if (pythonNumbers) return res.end(pythonDecode(JSON.stringify(state.settings), true));
+      if (pythonNumbers) return res.end(await pythonDecode(JSON.stringify(state.settings), true));
       return res.end(python ? pythonReply(state.settings, debug ? 2 : 0) : JSON.stringify(state.settings));
     }
     const key = req.url.split("/").at(-1);
@@ -990,7 +1001,7 @@ async function setupNative(t, { python = false, debug = false, pythonNumbers = f
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = Buffer.concat(chunks);
-      const decoded = pythonNumbers ? pythonDecode(body) : null;
+      const decoded = pythonNumbers ? await pythonDecode(body) : null;
       const value = decoded === null ? JSON.parse(body) : JSON.parse(decoded, (_, number, context) =>
         typeof number === "number" && JSON.stringify(number) !== context.source ? JSON.rawJSON(context.source) : number);
       if (state.rejectPost?.(value)) {
@@ -1009,9 +1020,22 @@ async function setupNative(t, { python = false, debug = false, pythonNumbers = f
     }
     state.mutations += 1;
     res.end();
+  };
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch(error => {
+      fixtureError ??= error;
+      res.destroy();
+    });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    if (fixtureError) {
+      const signal = fixtureError.signal ? ` (${fixtureError.signal})` : "";
+      t.diagnostic(`Native settings fixture failed${signal}: ${fixtureError.message}`);
+      throw fixtureError;
+    }
+  });
   assert.notEqual(server.address().port, 5600);
   const base = "http://127.0.0.1:" + server.address().port;
   const target = { base_url: base, server_version: version, webui_sha256: digest };
